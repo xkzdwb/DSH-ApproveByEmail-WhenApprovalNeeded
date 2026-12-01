@@ -1,33 +1,46 @@
-﻿# 把这段追加到 ~/.dsh/profiles/<profile>/cordis.patch.yml 的 insert 列表里。
+# 把这一项加进 ~/.dsh/profiles/desktop/cordis.patch.yml 的 `insert:` 列表里。
 #
 # 说明：
-# - name 指向本仓库里的插件文件，必须是机器上的绝对路径（Windows 用正斜杠更稳）。
-# - 插件跑在 DSH HOST 进程里（不受会话沙盒限制），所以能直接收发邮件。
+# - 位置不影响优先级：插件自己用 prepend 抢在浏览器那条应答者之前。
 # - 装在 profile 级 = 任意工作区的会话都生效。
-# - 同一个插件管两条通道：
+# - 同一个插件同时管两条应答通道 + 一条任务结束通知：
 #     approval/request        → 审批邮件（回「同意 / 拒绝」）
-#     user-questions/request  → 提问邮件（回「1. 2」；答完界面上的选项按钮自动收起）
-# - address 是「发信 + 收回复」的邮箱；to 是「收通知」的邮箱；allowFrom 是「谁有资格审批 / 作答」。
-#   三者可以是同一个地址（自己发给自己），也可以像下面这样分成两个账号。
+#     user-questions/request  → 提问邮件（回「1. 2」这样的行）
+#     session/event turn/end  → 任务结束邮件（会话名 + 最后答复 + 附件文件名，不带附件本体）
+# - address 是「发信 + 收回复」的邮箱；to 是「收通知」的邮箱；allowFrom 是「谁有资格审批」。
+#   三者可以是同一个地址，也可以像下面这样分成两个账号。
 # - 授权码不要写在这里，放 secrets.json（见 .gitignore）。
 # - 改完需要重启 DSH 才会加载。
 - insert:
     - id: approval-email
-      name: "/absolute/path/to/DSH-ApproveByEmail-WhenApprovalNeeded/src/plugin.js"
+      name: "<插件目录>/src/plugin.js"
       config:
-        address: sender@example.com
-        to: approver@example.com
-        allowFrom:
+        address: sender@example.com            # 发信 + 收回复的账号
+        to: approver@example.com               # 通知寄给谁
+        allowFrom:                           # 谁有资格审批 / 作答
           - approver@example.com
-        secretsFile: "/absolute/path/to/DSH-ApproveByEmail-WhenApprovalNeeded/secrets.json"
+        secretsFile: "<插件目录>/secrets.json"
         pollIntervalMs: 5000
-        # 0 = 永不超时，一直等你回复
+        # 永不超时：持续等待邮件回复
         waitMs: 0
-        # 审批是否同时在界面弹卡。默认 false：审批卡弹出后没有 Host 侧关闭通道，
-        # 邮件批完会留在屏幕上。true = 并行抢答（卡片可能残留）。
-        # 提问不受影响：永远弹卡，答完由投影自动收卡。
+        # 桌面优先：先把请求交给界面，界面在这么多毫秒内没给结论才发邮件。
+        # 30000 = 30 秒。0 = 关（立刻发邮件，跟旧版一样）。
+        # 注意：>0 时界面卡一定会弹出来（不然没人能在那 30 秒里点），
+        # 而弹出来的卡在邮件答完后 Host 侧收不掉 —— 这是 DSH 客户端的限制。
+        desktopFirstMs: 30000
+        # 审批是否同时在界面弹卡。默认 false，因为审批卡一旦弹出就没有 Host 侧的关闭通道，
+        # 邮件批完会一直留在屏幕上。设成 true = 旧的「并行抢答」（卡片可能残留）。
+        # desktopFirstMs > 0 时它是隐含开启的。
         showApprovalCard: false
         # 提问是否同时在界面弹选项卡（默认 false，理由同上：弹出来就收不掉）。
         showQuestionCard: false
-        # true = 只发通知，回复不作为放行依据（仅对审批生效）
+        # 只发通知、不参与放行时改成 true（仅对审批生效）
         notifyOnly: false
+        # 任务结束发完成邮件：会话名 + 最后一次答复 + 附件文件名（邮件不带附件本体）
+        notifyOnTurnEnd: true
+        taskEndSubjectPrefix: "[DSH 完成]"
+        # 完成邮件发出后的「邮件待命」窗口：这段时间内回邮件，内容会被当成一句话
+        # 输入投回那个会话，于是任务继续跑。1800000 = 半小时，0 = 关。
+        idleAfterMailMs: 1800000
+        # 投回去时加在正文前面的标记（让你在会话里一眼看出这条是邮件来的）
+        afterMailPromptPrefix: "[邮件指令]"

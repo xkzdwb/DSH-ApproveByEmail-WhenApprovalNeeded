@@ -1,4 +1,4 @@
-﻿// 提问（ask_user_question）的邮件渲染与回复解析。
+// 提问（ask_user_question）的邮件渲染与回复解析。
 //
 // Host 侧的约定（@deepseek-ai/dsh-user-questions）：
 //   请求：{ questions: [{ id, question, detail?, header?, options?: [{ label, description? }], multiSelect? }],

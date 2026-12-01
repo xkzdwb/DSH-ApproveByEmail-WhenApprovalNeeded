@@ -1,13 +1,9 @@
-// 连通性诊断：直接和邮箱服务商的 SMTP / IMAP 对话，不经过 DSH。
-// 用法（在仓库根目录下）：
+// 连通性诊断：直接和 163 的 SMTP / IMAP 对话，不经过 DSH。
+// 用法（在插件目录下）：
 //   node tools/probe-mail.mjs --send                  只发一封测试通知
 //   node tools/probe-mail.mjs --watch 300             只收信，盯 5 分钟
 //   node tools/probe-mail.mjs --send --watch 300      发完等你的回复（推荐：一次验证全链路）
-//   node tools/probe-mail.mjs --imap-only             只验 IMAP 登录
-//
-// 邮箱与地址从这三个地方取，优先级从高到低：
-//   --address / --to / --allow-from 命令行参数
-//   secrets.json 里的 address / to / allowFrom 字段
+//   node tools/probe-mail.mjs --imap-only             只验 IMAP 登录（163 的 ID 命令就在这一步）
 //
 // 退出码：0 成功 / 2 SMTP 失败 / 3 IMAP 失败 / 4 没等到回复 / 5 参数或配置有问题
 import { readFileSync } from 'node:fs'
@@ -40,26 +36,15 @@ const token = String(argValue('--token', newToken()))
 const say = (message) => console.log(message)
 const mask = (text) => `${String(text).slice(0, 2)}****${String(text).slice(-2)}`
 
-/** secrets.json 里的 address / to / allowFrom 可以当默认值用。 */
-let secrets = {}
-try {
-  secrets = JSON.parse(readFileSync(secretsFile, 'utf8'))
-} catch {
-  /* 没有 secrets 文件就只认命令行参数 */
-}
-
-const address = argValue('--address', secrets.address ?? '')
-const to = argValue('--to', secrets.to ?? address)
-const allowFrom = argValue('--allow-from', secrets.allowFrom ?? address)
-
-if (address === '') {
-  say('没给发信邮箱。用 --address 指定，或把它写进 secrets.json 的 address 字段（可参考 secrets.example.json）。')
-  process.exit(5)
-}
-
 let settings
 try {
-  settings = readSettings({ address, to, allowFrom: [allowFrom], secretsFile, pollIntervalMs: 3000 })
+  settings = readSettings({
+    address: argValue('--address', 'sender@example.com'),
+    to: argValue('--to', 'approver@example.com'),
+    allowFrom: [argValue('--allow-from', 'approver@example.com')],
+    secretsFile,
+    pollIntervalMs: 3000,
+  })
 } catch (error) {
   say(`配置有问题：${error?.message ?? error}`)
   process.exit(5)
@@ -118,10 +103,10 @@ if (wantsImapOnly || watchSeconds > 0) {
     log: (message) => say(`       · ${message}`),
   })
 
-  // 先空跑一次，确认登录/SELECT 都通（有的服务商还要求登录后先发 ID 命令）。
+  // 先空跑一次，确认登录/SELECT 都通（163 不发 ID 就会在这里报错）。
   try {
     await watcher.poll({ filter: () => false })
-    say('[IMAP] 登录并选中收件箱成功')
+    say('[IMAP] 登录并选中收件箱成功（含 163 要求的 ID 命令）')
   } catch (error) {
     say(`[IMAP] 失败：${error?.message ?? error}`)
     await watcher.close()

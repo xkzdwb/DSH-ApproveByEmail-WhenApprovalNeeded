@@ -1,4 +1,4 @@
-﻿// DSH 插件入口：把「邮件通道」挂到两个瀑布的最外层。
+// DSH 插件入口：把「邮件通道」挂到两个瀑布的最外层。
 //   approval/request        审批（提权、写工作区外……）
 //   user-questions/request  提问（AI 给出选项让你选）
 //
@@ -7,10 +7,10 @@
 //
 // 装配（~/.dsh/profiles/desktop/cordis.patch.yml 的 insert 列表）：
 //   - id: approval-email
-//     name: "/path/to/DSH-ApproveByEmail-WhenApprovalNeeded/src/plugin.js"
+//     name: "<插件目录>/src/plugin.js"
 //     config:
 //       address: sender@example.com
-//       secretsFile: "/path/to/DSH-ApproveByEmail-WhenApprovalNeeded/secrets.json"
+//       secretsFile: "<插件目录>/secrets.json"
 //       pollIntervalMs: 5000
 // 改完需要重启 DSH 才会加载（插件在 HOST 启动时装载）。
 import { dirname, join } from 'node:path'
@@ -19,6 +19,9 @@ import { readSettings } from './config.mjs'
 import { createAnswerer } from './answerer.mjs'
 import { sendMail } from './mail-smtp.mjs'
 import { MailboxWatcher } from './mail-imap.mjs'
+import { createTaskEndNotifier, fallbackTitle } from './task-end.mjs'
+import { createMailCommander, createPromptDeliverer } from './followup.mjs'
+import { createButtonHub } from './button.mjs'
 
 const name = 'approval-email'
 const inject = ['approval']
@@ -41,15 +44,60 @@ function apply(ctx, rawConfig) {
     return
   }
 
+  // 邮件里的「同意 / 拒绝」按钮。
+  //   reply 形态（默认）：mailto 直链，点开就是填好的回信 —— 不需要本地 HTTP 服务，
+  //                       也不需要手机和电脑同网，所以这里连监听都不开。
+  //   copy  形态：起 HTTP 服务，点开页面把文字送进剪贴板（需要手机与电脑同一个 WiFi）。
+  // 服务起不来（端口被占、权限不够）也不影响主链路：邮件退化成只有正文手打写法。
+  const buttons = settings.mailButtonMode === 'copy' ? createButtonHub({ settings, log }) : null
+
   const deps = {
     sendMail,
     createWatcher: (options) => new MailboxWatcher(options),
     log,
+    buttons,
     auditFile: settings.auditFile === '' ? join(here, '..', 'audit', 'audit.jsonl') : settings.auditFile,
   }
 
   const approvals = createAnswerer({ settings, deps, kind: 'approval' })
   const questions = createAnswerer({ settings, deps, kind: 'question' })
+
+  // 完成邮件之后的邮件待命：窗口期内回的邮件当成一句话输入投回那个会话。
+  // 带待办令牌的信不在这里处理（那是审批/提问的答复），由上面两个 answerer 认领。
+  const commander = createMailCommander({
+    settings,
+    deps: {
+      createWatcher: deps.createWatcher,
+      log,
+      auditFile: deps.auditFile,
+      deliverPrompt: createPromptDeliverer({ ctx, settings }),
+      pendingTokens: () => [...approvals.pendingTokens(), ...questions.pendingTokens()],
+    },
+  })
+
+  // 任务结束通知：监听 post-commit 的 session/event，只处理 turn/end，发信不阻塞 turn 边界。
+  const taskEnds = createTaskEndNotifier({
+    settings,
+    deps: {
+      ...deps,
+      // 完成邮件发出后开（或顺延）该会话的待命窗口。
+      onDelivered: (session, info) => commander.open(session, info),
+    },
+    resolveTitle: (session) => {
+      try {
+        // 发信时再取标题服务：它可能比本插件晚注册，挂载时取一次会永远是 undefined。
+        const titleService = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined
+        const title = titleService?.get?.(session)?.title
+        if (typeof title === 'string' && title.trim() !== '') return title.trim()
+      } catch {
+        // 标题服务不可用时退回首条用户消息，不影响通知本身。
+      }
+      return fallbackTitle(session)
+    },
+  })
+  if (settings.notifyOnTurnEnd) {
+    ctx.on('session/event', (session, event) => taskEnds.handle(session, event))
+  }
 
   ctx.on('approval/request', (req, next) => approvals.handle(req, next), { prepend: true })
 
@@ -59,15 +107,22 @@ function apply(ctx, rawConfig) {
   })
 
   ctx.effect(() => () => {
-    log('正在卸载：放掉等待中的审批/提问与收信连接')
+    log('正在卸载：放掉等待中的审批/提问、待命窗口与收信连接')
     void approvals.stop()
     void questions.stop()
-  }, `${name}: 邮件审批与提问通道`)
+    void taskEnds.stop()
+    void commander.stop()
+    void buttons?.close()
+  }, `${name}: 邮件审批、提问、任务结束通知与邮件待命`)
 
   log(`已挂载：${settings.address}（SMTP ${settings.smtp.host}:${settings.smtp.port}，IMAP ${settings.imap.host}:${settings.imap.port}，`
     + `轮询 ${settings.pollIntervalMs}ms，${settings.waitMs === 0 ? '永不超时' : `${settings.waitMs}ms 超时`}`
     + `${settings.notifyOnly ? '，仅通知模式' : ''}`
-    + `，审批界面卡${settings.showApprovalCard ? '开' : '关'}，提问邮件与选项卡并行）`)
+    + `，桌面优先 ${settings.desktopFirstMs === 0 ? '关（邮件即刻发）' : `${Math.round(settings.desktopFirstMs / 1000)} 秒`}`
+    + `，任务结束邮件${settings.notifyOnTurnEnd ? '开' : '关'}`
+    + `，邮件待命${settings.idleAfterMailMs === 0 ? '关' : `${Math.round(settings.idleAfterMailMs / 60000)} 分钟`}`
+    + `，审批界面卡${settings.showApprovalCard ? '开' : '关'}，提问界面卡${settings.showQuestionCard ? '开' : '关'}`
+    + `，邮件按钮${settings.mailButtonMode === 'off' ? '关' : settings.mailButtonMode === 'copy' ? '复制形态（点开网页，需同网）' : '回信形态（点开即一封填好的回信）'}）`)
 }
 
 export { apply, inject, name }

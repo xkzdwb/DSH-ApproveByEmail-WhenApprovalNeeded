@@ -19,6 +19,9 @@ export const DEFAULTS = {
   // 客户端只要还握着那条转发请求（card.hasRequest() / hasWaterfall()），就永不删卡，
   // 投影怎么变都没用。所以邮件答完时卡片收不掉 —— 干脆不弹。
   showQuestionCard: false,
+  // 桌面优先窗口（毫秒）：>0 时先把请求交给界面，界面在这段时间内没给结论才发邮件。
+  // 0 = 老行为（立刻发邮件，不等界面）。设了它就意味着界面卡会弹出来（想让人点）。
+  desktopFirstMs: 30000,
   secretsFile: '',             // 放授权码的 JSON 文件；也可直接在 config 里写 authCode
   authCode: '',
   smtp: DEFAULT_SMTP,
@@ -27,10 +30,48 @@ export const DEFAULTS = {
   waitMs: 0,                   // 0 = 永不超时（按你的要求：持续等待）
   notifyOnly: false,           // true = 只发通知，回复不作为放行依据
   confirmByEmail: false,       // true = 结论落地后再回一封「已处理」
+  notifyOnTurnEnd: true,       // true = 每个任务（turn）结束都发一封完成邮件
+  taskEndSubjectPrefix: '[DSH 完成]',
+  taskEndMaxReplyChars: 0,     // >0 时正文里的答复只保留这么多字（0 = 全文）
+  // 发信之后的「空窗等待」：完成邮件发出后先等 idleWaitMs，这段时间里来的邮件回复
+  // 仍然能放行/作答（因为待办还挂着）；有回复就继续，没回复就收摊。
+  idleAfterMailMs: 1800000,    // 0 = 不等，发完就结束
+  afterMailPromptPrefix: '[邮件指令]',
+  // 邮件指令（不是对某个待办令牌的回复）要不要当作一句话的输入交给会话。
+  allowMailCommands: true,
   allowFrom: [],               // 额外允许的发件人（默认只认 address）
   auditFile: '',               // 审计 JSONL；留空则放在插件目录 audit/audit.jsonl
   language: 'zh',
   timeZone: 'Asia/Shanghai',   // 邮件里展示时间用的时区
+  // ---- 邮件里的按钮 ----
+  // 默认 'off'：邮件里**没有任何按钮、没有任何链接**，只有两行大字答案让你整行复制。
+  // 形态：'off'   = 纯文字（默认，推荐：不依赖网络 / 端口 / 手机系统）；
+  //       'reply' = 额外给两个 mailto 按钮（点开就是一封填好的回信）；
+  //       'copy'  = 额外给两个网页按钮（打开页面把文字送进剪贴板，需手机与电脑同网）。
+  mailButtonMode: 'off',
+  mailButtons: false,          // 兼容旧写法：只表达「要不要按钮」，缺省跟 mailButtonMode 走
+  buttonPort: 0,               // 0 = 随机端口（只 copy 形态需要）
+  buttonHost: '0.0.0.0',       // 0.0.0.0 = 局域网可达（手机同 WiFi 能点）；127.0.0.1 = 只本机
+  buttonBaseUrl: '',           // 手动指定链接前缀（隧道/DDNS）；留空 = 自动取局域网 IP
+}
+
+/** 允许的按钮形态。 */
+export const BUTTON_MODES = ['reply', 'copy', 'off']
+
+/**
+ * 把按钮形态归一化。
+ *
+ * 优先级：显式写了 `mailButtonMode`（且是合法值）就用它；否则退回 **`off`**。
+ * 旧的 `mailButtons: true` 不再能打开按钮 —— 按钮是「点了会打开东西」的东西，
+ * 想要它得明确写 `mailButtonMode: reply` 或 `copy`。写错了一律当 `off`，
+ * 因为「形态没配对」绝不该让整条审批通道失效，也不该悄悄放出一个链接。
+ * @param input - 原始配置。
+ * @returns 'reply' | 'copy' | 'off'
+ */
+export function resolveButtonMode(input) {
+  const explicit = String(value(input.mailButtonMode, '') ?? '').trim().toLowerCase()
+  if (BUTTON_MODES.includes(explicit)) return explicit
+  return 'off'
 }
 
 /** cordis 的 Config 字段可能是即时引用（.get()），也可能已是纯值。 */
@@ -89,6 +130,10 @@ export function readSettings(rawConfig) {
     throw new Error(`config.to 必须是完整的邮箱地址，现在是 ${JSON.stringify(to)}`)
   }
 
+
+  // 按钮形态只解析一次（resolveButtonMode 既要看 mailButtonMode，也要兼容旧的 mailButtons）。
+  const buttonMode = resolveButtonMode(input)
+
   return {
     address,
     to,
@@ -99,6 +144,8 @@ export function readSettings(rawConfig) {
     questionSubjectPrefix: String(value(input.questionSubjectPrefix, DEFAULTS.questionSubjectPrefix)),
     showApprovalCard: value(input.showApprovalCard, DEFAULTS.showApprovalCard) === true,
     showQuestionCard: value(input.showQuestionCard, DEFAULTS.showQuestionCard) === true,
+    // 桌面优先窗口。注意语义：>0 时界面先拿到请求（卡会弹出来），超时才发邮件。
+    desktopFirstMs: numberOr(input.desktopFirstMs, DEFAULTS.desktopFirstMs),
     smtp: {
       host: String(smtp.host),
       port: Number(smtp.port),
@@ -115,9 +162,23 @@ export function readSettings(rawConfig) {
     waitMs: numberOr(input.waitMs, DEFAULTS.waitMs),
     notifyOnly: value(input.notifyOnly, DEFAULTS.notifyOnly) === true,
     confirmByEmail: value(input.confirmByEmail, DEFAULTS.confirmByEmail) === true,
+    notifyOnTurnEnd: value(input.notifyOnTurnEnd, DEFAULTS.notifyOnTurnEnd) === true,
+    taskEndSubjectPrefix: String(value(input.taskEndSubjectPrefix, DEFAULTS.taskEndSubjectPrefix)),
+    taskEndMaxReplyChars: numberOr(input.taskEndMaxReplyChars, DEFAULTS.taskEndMaxReplyChars),
+    idleAfterMailMs: numberOr(input.idleAfterMailMs, DEFAULTS.idleAfterMailMs),
+    afterMailPromptPrefix: String(value(input.afterMailPromptPrefix, DEFAULTS.afterMailPromptPrefix)),
+    allowMailCommands: value(input.allowMailCommands, DEFAULTS.allowMailCommands) === true,
     allowFrom: (value(input.allowFrom, DEFAULTS.allowFrom) ?? []).map((item) => String(item).trim().toLowerCase()),
     auditFile: String(value(input.auditFile, DEFAULTS.auditFile)),
     language: String(value(input.language, DEFAULTS.language)),
     timeZone: String(value(input.timeZone, DEFAULTS.timeZone)),
+    // ---- 邮件里的按钮 ----
+    mailButtonMode: buttonMode,
+    // 兼容字段：只表达「要不要按钮」，默认形态下恒为 false。
+    mailButtons: buttonMode !== 'off',
+    buttonPort: numberOr(input.buttonPort, DEFAULTS.buttonPort),
+    // 空字符串会让 http 监听退回默认；显式给个兜底，免得 yml 里写成空。
+    buttonHost: String(value(input.buttonHost, DEFAULTS.buttonHost)).trim() || DEFAULTS.buttonHost,
+    buttonBaseUrl: String(value(input.buttonBaseUrl, DEFAULTS.buttonBaseUrl)).trim(),
   }
 }

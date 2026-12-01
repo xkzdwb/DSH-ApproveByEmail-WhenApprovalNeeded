@@ -11,6 +11,19 @@ const DENY_RE = /(拒绝|拒絕|驳回|駁回|不同意|不允许|不允許|禁�
 /** 回复前缀：中英文邮件客户端各不相同。 */
 const REPLY_PREFIX_RE = /^\s*(re|答复|答覆|回复|回覆|aw|sv)\s*[:：]/i
 
+/**
+ * 这封邮件看起来是不是一封「回复」（而不是新写的）。
+ * 判断依据与 screenHeaders 一致：In-Reply-To / References 头，或主题的 Re: 前缀。
+ * 待命期（followup）拿它区分「回信作答」与「新写一条命令」。
+ * @param headerText - header 区（latin1）。
+ * @returns { boolean }
+ */
+export function looksLikeReply(headerText) {
+  const headers = parseHeaders(headerText)
+  if (headers.has('in-reply-to') || headers.has('references')) return true
+  return REPLY_PREFIX_RE.test(headers.decoded('subject') ?? '')
+}
+
 /** 从 From 头里取出纯地址。 */
 export function senderAddress(value) {
   const text = String(value ?? '')
@@ -40,6 +53,29 @@ export function screenHeaders(headerText, { address, allowFrom = [] } = {}) {
   if (!isReply) return null
 
   return { from, subject }
+}
+
+/**
+ * 待命期的第一道筛子：这封信是不是「本人从允许的地址发来的新命令」。
+ * 与 screenHeaders 的差别只有一条：**不要求它是回复**。窗口期里你随手新写一封
+ * 也算数（手机邮箱里新建邮件比回复更顺手），所以这里不查 In-Reply-To / Re: 前缀。
+ * @param headerText - header 区（latin1）。
+ * @param options.address - 唯一认可的收件人/发件人地址。
+ * @param options.allowFrom - 额外允许的发件人。
+ * @returns { from, subject } 或 null（不关心这封）。
+ */
+export function screenCommandHeaders(headerText, { address, allowFrom = [] } = {}) {
+  const headers = parseHeaders(headerText)
+
+  // 我们自己发出去的通知（审批、完成邮件）被投回同一个收件箱时别当成命令。
+  if (String(headers.get('x-dsh-approval') ?? '').trim().toLowerCase() === 'notify') return null
+  if (String(headers.get('x-dsh-task-end') ?? '').trim() !== '') return null
+
+  const from = senderAddress(headers.decoded('from'))
+  const allowed = new Set([String(address ?? '').toLowerCase(), ...allowFrom.map((item) => String(item).toLowerCase())])
+  if (from === '' || !allowed.has(from)) return null
+
+  return { from, subject: headers.decoded('subject') ?? '' }
 }
 
 /**

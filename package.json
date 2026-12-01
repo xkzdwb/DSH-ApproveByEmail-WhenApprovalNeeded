@@ -1,9 +1,9 @@
 {
   "name": "dsh-approve-by-email",
-  "version": "1.1.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
-  "description": "DSH 的邮件通道：需要审批时发邮件、回复即可放行；AI 给出选项让你选时也发邮件，答完界面选项卡自动收起。零依赖",
+  "description": "DSH 邮件通道：审批/提问先在桌面等 30 秒，没人动才发邮件；每个任务结束发完成邮件，之后留 30 分钟窗口，回信即继续执行。零依赖",
   "license": "MIT",
   "engines": {
     "node": ">=20"
@@ -19,14 +19,17 @@
     "smtp",
     "imap"
   ],
+  "main": "src/plugin.js",
+  "files": [
+    "src/",
+    "examples/",
+    "README.md",
+    "LICENSE",
+    "secrets.example.json"
+  ],
   "scripts": {
     "test": "node test/run-tests.mjs",
+    "test:buttons": "node test/run-button-tests.mjs",
     "probe": "node tools/probe-mail.mjs"
-  },
-  "main": "src/plugin.js",
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    }
   }
 }
