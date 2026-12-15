@@ -32,7 +32,13 @@ export const DEFAULTS = {
   confirmByEmail: false,       // true = 结论落地后再回一封「已处理」
   notifyOnTurnEnd: true,       // true = 每个任务（turn）结束都发一封完成邮件
   taskEndSubjectPrefix: '[DSH 完成]',
+  taskEndDisplayName: 'DSH 完成', // 完成邮件的发件人显示名；审批/提问邮件仍用 displayName
   taskEndMaxReplyChars: 0,     // >0 时正文里的答复只保留这么多字（0 = 全文）
+  // 交付文件恰好 1–2 个时，把文件本体作为邮件附件附上（只认 present 声明的交付物）。
+  // 更多/更少都退回只列文件名；读不到、超限的文件自动跳过，绝不影响发信。
+  taskEndAttachDeliverables: true,
+  taskEndAttachMaxBytes: 20 * 1024 * 1024, // 单个附件上限（字节）；0 = 不限（仍有 25MB 总量硬顶）
+  taskEndAttachWhitelist: [],  // 允许附上的扩展名（如 ['.pdf', '.docx']）；空 = 不限制
   // 发信之后的「空窗等待」：完成邮件发出后先等 idleWaitMs，这段时间里来的邮件回复
   // 仍然能放行/作答（因为待办还挂着）；有回复就继续，没回复就收摊。
   idleAfterMailMs: 1800000,    // 0 = 不等，发完就结束
@@ -164,7 +170,13 @@ export function readSettings(rawConfig) {
     confirmByEmail: value(input.confirmByEmail, DEFAULTS.confirmByEmail) === true,
     notifyOnTurnEnd: value(input.notifyOnTurnEnd, DEFAULTS.notifyOnTurnEnd) === true,
     taskEndSubjectPrefix: String(value(input.taskEndSubjectPrefix, DEFAULTS.taskEndSubjectPrefix)),
+    taskEndDisplayName: String(value(input.taskEndDisplayName, DEFAULTS.taskEndDisplayName)),
     taskEndMaxReplyChars: numberOr(input.taskEndMaxReplyChars, DEFAULTS.taskEndMaxReplyChars),
+    taskEndAttachDeliverables: value(input.taskEndAttachDeliverables, DEFAULTS.taskEndAttachDeliverables) === true,
+    taskEndAttachMaxBytes: numberOr(input.taskEndAttachMaxBytes, DEFAULTS.taskEndAttachMaxBytes),
+    taskEndAttachWhitelist: Array.isArray(value(input.taskEndAttachWhitelist, DEFAULTS.taskEndAttachWhitelist))
+      ? value(input.taskEndAttachWhitelist, DEFAULTS.taskEndAttachWhitelist).map((item) => String(item).trim().toLowerCase()).filter((item) => item !== '')
+      : DEFAULTS.taskEndAttachWhitelist,
     idleAfterMailMs: numberOr(input.idleAfterMailMs, DEFAULTS.idleAfterMailMs),
     afterMailPromptPrefix: String(value(input.afterMailPromptPrefix, DEFAULTS.afterMailPromptPrefix)),
     allowMailCommands: value(input.allowMailCommands, DEFAULTS.allowMailCommands) === true,

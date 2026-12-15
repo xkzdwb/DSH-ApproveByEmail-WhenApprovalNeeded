@@ -1,11 +1,11 @@
 // 离线回归：不联网、不登录，用假 SMTP / 假 IMAP 把整条链路跑一遍。
 // 跑法：node test/run-tests.mjs（退出码 0 = 全过）
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startFakeSmtp, startFakeImap } from './servers.mjs'
-import { buildMail, splitMessage, parseHeaders, parseMessage, encodeHeader, decodeWords, decodeTransfer, htmlToText, extractNewText } from '../src/mime.mjs'
+import { buildMail, splitMessage, parseHeaders, parseMessage, encodeHeader, decodeWords, decodeTransfer, htmlToText, extractNewText, contentTypeFor, splitMultipart } from '../src/mime.mjs'
 import { newToken, extractTokens } from '../src/token.mjs'
 import { screenHeaders, readDecision } from '../src/decision.mjs'
 import { readSettings } from '../src/config.mjs'
@@ -13,7 +13,7 @@ import { sendMail } from '../src/mail-smtp.mjs'
 import { MailboxWatcher } from '../src/mail-imap.mjs'
 import { createAnswerer } from '../src/answerer.mjs'
 import { buildQuestionMail, interpretAnswer } from '../src/questions.mjs'
-import { eventsForTurn, collectTurnReport, fallbackTitle, describeEndReason, buildTaskEndMail, createTaskEndNotifier } from '../src/task-end.mjs'
+import { eventsForTurn, collectTurnReport, fallbackTitle, startedAtOf, describeEndReason, buildTaskEndMail, createTaskEndNotifier, pickEmbeddableDeliverables, loadAttachments, MAX_EMBEDDED_ATTACHMENTS } from '../src/task-end.mjs'
 import { createMailCommander } from '../src/followup.mjs'
 import { screenCommandHeaders } from '../src/decision.mjs'
 import { appendAudit } from '../src/audit.mjs'
@@ -147,6 +147,46 @@ check('extractNewText 砍掉 163 的「---- 回复的原邮件 ----」+ 管道�
 })
 
 // ---------------------------------------------------------------- 令牌
+
+group('MIME：附件')
+check('不带附件时仍是 multipart/alternative（旧形态逐字节不变）', () => {
+  const raw = buildMail({ from: ADDRESS, to: ADDRESS, subject: 's', text: '正文', html: '<p>正文</p>', messageId: '<m@x>', date: new Date(0) })
+  const { headerText } = splitMessage(raw)
+  assert.match(parseHeaders(headerText).get('content-type'), /multipart\/alternative/)
+  assert.equal(raw.includes('Content-Disposition'), false)
+})
+check('带附件时外套 multipart/mixed，附件字节可完整解回，正文解析不受干扰', () => {
+  const payload = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x10])
+  const raw = buildMail({
+    from: ADDRESS, to: ADDRESS, subject: 's', text: '正文', html: '<p>正文</p>', messageId: '<m@x>', date: new Date(0),
+    attachments: [{ name: '报告.pdf', contentType: 'application/pdf', content: payload }],
+  })
+  const top = splitMessage(raw)
+  const topHeaders = parseHeaders(top.headerText)
+  const contentType = topHeaders.get('content-type')
+  assert.match(contentType, /multipart\/mixed/)
+  const boundary = /boundary="([^"]+)"/.exec(contentType)[1]
+  const parts = splitMultipart(top.body, boundary)
+  assert.equal(parts.length, 2)
+  const attachHeaders = parseHeaders(parts[1].headerText)
+  assert.equal(attachHeaders.get('content-type').split(';')[0].trim(), 'application/pdf')
+  assert.match(attachHeaders.get('content-disposition'), /attachment/)
+  assert.match(attachHeaders.get('content-disposition'), /filename\*=/, '中文文件名要有 RFC5987 的 filename*')
+  const decoded = decodeTransfer(parts[1].body, attachHeaders.get('content-transfer-encoding'))
+  assert.ok(decoded.equals(payload), 'base64 解回后字节要一致')
+  assert.equal(parseMessage(top.headerText, top.body), '正文')
+})
+check('附件文件名是纯 ASCII 时不写 filename*', () => {
+  const raw = buildMail({ from: ADDRESS, to: ADDRESS, subject: 's', text: 't', messageId: '<m@x>', attachments: [{ name: 'report.pdf', contentType: 'application/pdf', content: Buffer.from('x') }] })
+  assert.match(raw, /filename="report\.pdf"/)
+  assert.equal(raw.includes('filename*'), false)
+})
+check('contentTypeFor 猜常见类型，认不出给 octet-stream', () => {
+  assert.equal(contentTypeFor('周报.docx'), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+  assert.equal(contentTypeFor('数据.xlsx'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  assert.equal(contentTypeFor('说明.另一个'), 'application/octet-stream')
+  assert.equal(contentTypeFor('无后缀'), 'application/octet-stream')
+})
 
 group('令牌')
 check('令牌是 8 位小写十六进制', () => {
@@ -574,6 +614,18 @@ check('提问邮件里能看到题号、选项与「怎么回」', () => {
   assert.match(text, /2\) B 方案/)
   assert.match(text, /1\. 2/)
 })
+check('提问邮件带上会话名与会话最初开始时间', () => {
+  const { text, html } = buildQuestionMail({
+    settings: readSettings({ address: ADDRESS, authCode: 'x' }),
+    token: 'abcd1234',
+    request: QUESTION_REQUEST,
+    session: { title: '写周报', startedAt: new Date('2026-12-01T15:39:39Z') },
+  })
+  assert.ok(text.includes('会话名称：写周报（最初开始时间：2026/12/01 23:39:39）'), `纯文本里要有会话名称：\n${text}`)
+  assert.ok(html.includes('写周报（最初开始时间：2026/12/01 23:39:39）'), 'HTML 里也要有')
+  assert.ok(text.indexOf('会话名称：') < text.indexOf('会话：'), '纯文本里会话名称要在会话编码前')
+  assert.ok(html.indexOf('会话名称') < html.indexOf('会话：'), 'HTML 里会话名称要在会话编码前')
+})
 check('按题号+选项号作答', () => {
   const message = questionReply({ uid: 1, token: 'abcd1234', body: '1. 2\n2. 1' })
   const result = interpretAnswer({ ...message, tokens: ['abcd1234'], request: QUESTION_REQUEST })
@@ -748,7 +800,7 @@ function assistantEvent(seq, turn, replyText, extra = []) {
 }
 
 const TURN_EVENTS = [
-  { type: 'turn/start', seq: 1, data: { turn: 1 } },
+  { type: 'turn/start', seq: 1, time: 1796139579011, data: { turn: 1 } },
   userEvent(2, [{ type: 'text', text: '第一轮任务' }, { type: 'file', attachment: { name: '旧附件.txt', bytes: 1 } }]),
   assistantEvent(3, 1, '第一轮答复'),
   { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } },
@@ -782,12 +834,121 @@ check('fallbackTitle 用首条用户消息的首行', () => {
   const session = sessionWith([userEvent(1, [{ type: 'text', text: '  \n  给周报起个标题\n后面还有正文' }])])
   assert.equal(fallbackTitle(session), '给周报起个标题')
 })
+check('startedAtOf 优先 header.createdAt，退回首条事件 time，都没有用当前时间', () => {
+  const base = 1796139579011
+  const fromHeader = startedAtOf(sessionWith(TURN_EVENTS, { createdAt: base }))
+  assert.equal(fromHeader.getTime(), base)
+  const fromEvent = startedAtOf(sessionWith(TURN_EVENTS))
+  assert.equal(fromEvent.getTime(), base)
+  const fromEventSeconds = startedAtOf(sessionWith([{ type: 'turn/start', seq: 1, time: 1796139579, data: { turn: 1 } }]))
+  assert.equal(fromEventSeconds.getTime(), 1796139579000)
+  const fallbackValue = startedAtOf(sessionWith([]))
+  assert.ok(Math.abs(fallbackValue.getTime() - Date.now()) < 5000, '没有时间来源时应退回当前时间')
+})
+check('collectTurnReport 带上会话最初开始时间', () => {
+  const session = sessionWith(TURN_EVENTS, { createdAt: 1796139579011, cwd: 'C:\\work' })
+  const report = collectTurnReport(session, TURN_EVENTS[8])
+  assert.equal(report.startedAt.getTime(), 1796139579011)
+})
+
+group('交付文件随信附上（恰好 1–2 个才附）')
+check('pickEmbeddableDeliverables：0 个或超过 2 个不附，重复路径只算一个，消息里的 file 块不算', () => {
+  const call = (paths, seq) => ({ type: 'tool/call', seq, data: { turn: 1, step: 1, callId: 'c', name: 'present', arguments: JSON.stringify({ files: paths.map((path) => ({ path })) }) } })
+  assert.deepEqual(pickEmbeddableDeliverables([call(['C:/work/a.pdf'], 1)]), [{ name: 'a.pdf', path: 'C:/work/a.pdf' }])
+  assert.deepEqual(pickEmbeddableDeliverables([call(['C:/work/a.pdf'], 1), call(['C:/work/a.pdf'], 2)]), [{ name: 'a.pdf', path: 'C:/work/a.pdf' }])
+  assert.deepEqual(pickEmbeddableDeliverables([call(['C:/a.pdf', 'C:/b.docx', 'C:/c.md'], 1)]), [])
+  assert.deepEqual(pickEmbeddableDeliverables([]), [])
+  assert.deepEqual(pickEmbeddableDeliverables([userEvent(1, [{ type: 'file', attachment: { name: '输入.xlsx' } }])]), [])
+  assert.equal(MAX_EMBEDDED_ATTACHMENTS, 2)
+})
+check('loadAttachments：读成 Buffer、超限/白名单外/缺文件都跳过', () => {
+  writeFileSync(join(scratch, '交付A.pdf'), Buffer.from('AAA'))
+  writeFileSync(join(scratch, '交付B.txt'), Buffer.from('BBBBBB'))
+  const settings = readSettings({ address: ADDRESS, authCode: 'x', taskEndAttachMaxBytes: 4 })
+  const items = loadAttachments(
+    [
+      { name: '交付A.pdf', path: join(scratch, '交付A.pdf') },
+      { name: '交付B.txt', path: join(scratch, '交付B.txt') },
+      { name: '不存在.txt', path: join(scratch, '不存在.txt') },
+    ],
+    settings,
+  )
+  assert.deepEqual(items.map((item) => item.name), ['交付A.pdf'])
+  assert.equal(items[0].contentType, 'application/pdf')
+  assert.ok(items[0].content.equals(Buffer.from('AAA')))
+  const blocked = loadAttachments([{ name: '交付A.pdf', path: join(scratch, '交付A.pdf') }], readSettings({ address: ADDRESS, authCode: 'x', taskEndAttachWhitelist: ['.docx'] }))
+  assert.deepEqual(blocked, [])
+})
+await checkAsync('1 个交付文件 → turn/end 邮件真的带上附件本体', async () => {
+  writeFileSync(join(scratch, '周报.pdf'), Buffer.from('PDFPDF'))
+  const sent = []
+  const auditPath = join(scratch, 'audit-attach.jsonl')
+  const notifier = createTaskEndNotifier({
+    settings: readSettings({ address: ADDRESS, authCode: 'x', taskEndAttachDeliverables: true, auditFile: auditPath }),
+    deps: {
+      sendMail: async (options) => { sent.push(options); return { messageId: options.messageId } },
+      log: () => {},
+      auditFile: auditPath,
+    },
+    resolveTitle: () => '单交付',
+  })
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    userEvent(2, [{ type: 'text', text: '做周报' }]),
+    { type: 'tool/call', seq: 3, data: { turn: 1, step: 1, callId: 'c1', name: 'present', arguments: JSON.stringify({ files: [{ path: join(scratch, '周报.pdf') }] }) } },
+    assistantEvent(4, 1, '周报好了。'),
+    { type: 'turn/end', seq: 5, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  notifier.handle(sessionWith(events, {}), events[4])
+  await notifier.stop()
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].attachments.map((item) => item.name), ['周报.pdf'])
+  assert.ok(sent[0].attachments[0].content.equals(Buffer.from('PDFPDF')))
+  assert.ok(sent[0].text.includes('周报.pdf（交付文件，已附上）'))
+  assert.ok(sent[0].text.includes('1 个交付文件已作为附件附上'))
+  await waitFor(() => existsSync(auditPath) && readFileSync(auditPath, 'utf8').includes('"task-end"'), { what: '审计落盘' })
+  const auditLine = readFileSync(auditPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).find((entry) => entry.kind === 'task-end')
+  assert.deepEqual(auditLine.embedded, ['周报.pdf'])
+})
+await checkAsync('3 个交付文件或关掉开关 → 恢复只列名字、不带附件', async () => {
+  const call = (paths, seq) => ({ type: 'tool/call', seq, data: { turn: 1, step: 1, callId: 'c', name: 'present', arguments: JSON.stringify({ files: paths.map((path) => ({ path })) }) } })
+  const end = { type: 'turn/end', seq: 9, data: { turn: 1, reason: { kind: 'completed' } } }
+  const deps = { sendMail: async (options) => { sent.push(options); return { messageId: options.messageId } }, log: () => {} }
+  const sent = []
+
+  const manyEvents = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    userEvent(2, [{ type: 'text', text: '干活' }]),
+    call(['C:/a.pdf', 'C:/b.pdf', 'C:/c.pdf'], 3),
+    assistantEvent(4, 1, '好了'),
+    end,
+  ]
+  const many = createTaskEndNotifier({ settings: readSettings({ address: ADDRESS, authCode: 'x', auditFile: join(scratch, 'audit-many.jsonl') }), deps, resolveTitle: () => '多交付' })
+  many.handle(sessionWith(manyEvents, {}), end)
+  await many.stop()
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].attachments, [])
+  assert.ok(sent[0].text.includes('（本邮件不带附件本体，只列名字）'))
+
+  const singleEvents = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    userEvent(2, [{ type: 'text', text: '干活' }]),
+    call(['C:/a.pdf'], 3),
+    assistantEvent(4, 1, '好了'),
+    end,
+  ]
+  const off = createTaskEndNotifier({ settings: readSettings({ address: ADDRESS, authCode: 'x', taskEndAttachDeliverables: false, auditFile: join(scratch, 'audit-off.jsonl') }), deps, resolveTitle: () => '关了' })
+  off.handle(sessionWith(singleEvents, {}), end)
+  await off.stop()
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1].attachments, [])
+})
 check('describeEndReason 覆盖完成、中止、出错', () => {
   assert.equal(describeEndReason({ kind: 'completed' }), '正常完成')
   assert.match(describeEndReason({ kind: 'aborted', reason: { kind: 'user' } }), /已中止：用户中止/)
   assert.match(describeEndReason({ kind: 'error', error: { message: 'rate limited' } }), /出错：rate limited/)
 })
-check('buildTaskEndMail 有会话名、最后答复、附件名，并注明不带附件本体', () => {
+check('buildTaskEndMail 有会话名、开始时间、最后答复、附件名，并注明不带附件本体', () => {
   const settings = readSettings({ address: ADDRESS, authCode: 'x' })
   const mail = buildTaskEndMail({
     settings,
@@ -795,14 +956,27 @@ check('buildTaskEndMail 有会话名、最后答复、附件名，并注明不�
     report: {
       sessionId: 'session-1', cwd: 'C:\\work', turn: 1, reason: { kind: 'completed' },
       reply: '完成了，请查收。', attachments: [{ name: '周报.docx', kind: '交付文件' }],
+      startedAt: new Date(1796139579011),
     },
-    now: new Date('2026-11-09T05:00:00Z'),
+    now: new Date(1796139579011 + 60000),
   })
   assert.equal(mail.subject, '[DSH 完成] 写周报 任务结束')
-  assert.ok(mail.text.includes('会话名称：写周报'))
+  assert.ok(mail.text.includes('会话名称：写周报（最初开始时间：2026/12/01 23:39:39）'))
+  assert.ok(mail.html.includes('写周报（最初开始时间：2026/12/01 23:39:39）'))
+  assert.ok(mail.text.includes('时间：2026/12/01 23:40:39'))
   assert.ok(mail.text.includes('【最后一次对话答复】\n完成了，请查收。'))
   assert.ok(mail.text.includes('周报.docx（交付文件）'))
   assert.ok(mail.text.includes('（本邮件不带附件本体，只列名字）'))
+})
+check('buildTaskEndMail 没有开始时间时退回发送时间，邮件照发', () => {
+  const settings = readSettings({ address: ADDRESS, authCode: 'x' })
+  const mail = buildTaskEndMail({
+    settings,
+    title: '没有时间来源',
+    report: { sessionId: 's', reason: { kind: 'completed' }, reply: '好', attachments: [] },
+    now: new Date(1796139579011),
+  })
+  assert.ok(mail.text.includes('会话名称：没有时间来源（最初开始时间：2026/12/01 23:39:39）'))
 })
 check('taskEndMaxReplyChars 截断长答复并注明', () => {
   const settings = readSettings({ address: ADDRESS, authCode: 'x', taskEndMaxReplyChars: 5 })
@@ -832,11 +1006,13 @@ await checkAsync('turn/end → 发一封完成邮件；同一轮重复事件只�
   await notifier.stop()
   assert.equal(sent.length, 1)
   assert.equal(sent[0].to, ADDRESS)
+  assert.equal(sent[0].fromName, 'DSH 完成', '完成邮件发件人显示名应是 taskEndDisplayName')
   assert.equal(sent[0].extraHeaders['X-DSH-Task-End'], '1')
   assert.ok(sent[0].subject.includes('周报任务'))
   assert.ok(sent[0].text.includes('第二轮答复：已经生成报告。'))
+  assert.ok(sent[0].text.includes('会话名称：周报任务（最初开始时间：2026/12/01 23:39:39）'))
   assert.ok(sent[0].text.includes('报告.pdf'))
-  assert.equal('attachments' in sent[0], false, '本功能不该给邮件加附件')
+  assert.deepEqual(sent[0].attachments, [], '这轮的交付文件路径不存在，不该附上本体')
 })
 await checkAsync('子会话、分叉、关闭开关都不发', async () => {
   const base = readSettings({ address: ADDRESS, authCode: 'x', auditFile: join(scratch, 'audit-task-skip.jsonl') })
@@ -876,6 +1052,9 @@ check('任务结束配置的默认值正确', () => {
   assert.equal(settings.notifyOnTurnEnd, true)
   assert.equal(settings.taskEndSubjectPrefix, '[DSH 完成]')
   assert.equal(settings.taskEndMaxReplyChars, 0)
+  assert.equal(settings.taskEndAttachDeliverables, true)
+  assert.equal(settings.taskEndAttachMaxBytes, 20 * 1024 * 1024)
+  assert.deepEqual(settings.taskEndAttachWhitelist, [])
 })
 await checkAsync('没配 auditFile 时不落盘，也不报警告', async () => {
   const warnings = []

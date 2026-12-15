@@ -47,7 +47,7 @@ function findToken(headerText, bodyText, tokens) {
 /** 审批的适配器：邮件模板 + 「同意/拒绝」解析。 */
 const APPROVAL = {
   label: '审批',
-  render: ({ settings, token, req, now, buttons }) => buildNotification({ settings, token, req, now, buttons }),
+  render: ({ settings, token, req, now, session, buttons }) => buildNotification({ settings, token, req, now, session, buttons }),
   interpret: ({ headerText, bodyText, tokens }) => {
     const result = readDecision({ headerText, bodyText, tokens })
     const value = result.decision === null ? null : result.decision === 'allow' ? 'allowed-once' : 'rejected'
@@ -62,7 +62,7 @@ const APPROVAL = {
 /** 提问的适配器：选项清单 + 序号/原文/自定义解析。 */
 const QUESTION = {
   label: '提问',
-  render: ({ settings, token, req, now }) => buildQuestionMail({ settings, token, request: req, now }),
+  render: ({ settings, token, req, now, session }) => buildQuestionMail({ settings, token, request: req, now, session }),
   interpret: ({ headerText, bodyText, tokens, req }) => interpretAnswer({ headerText, bodyText, tokens, request: req }),
   describeAsked: (req) => `${Array.isArray(req?.questions) ? req.questions.length : 0} 道题`,
   describeValue: (value) => {
@@ -77,13 +77,14 @@ const QUESTION = {
 /**
  * 造一个应答者。
  * @param options.settings - readSettings() 的产物。
- * @param options.deps - { sendMail, createWatcher, log, auditFile, now, buttons }
+ * @param options.deps - { sendMail, createWatcher, log, auditFile, now, buttons, describeSession }
  *   buttons 是 button.mjs 的 hub（可选）；没有它邮件里就只有手打写法。
+ *   describeSession 把会话翻成 { title, startedAt }（可选）；没有它邮件里就少「会话名称」一行。
  * @param options.kind - 'approval' | 'question'
  * @returns { handle(req, next), stop(), pendingCount(), pendingTokens() }
  */
 export function createAnswerer({ settings, deps, kind = 'approval' }) {
-  const { sendMail, createWatcher, log, auditFile, buttons = null, now = () => new Date() } = deps
+  const { sendMail, createWatcher, log, auditFile, buttons = null, now = () => new Date(), describeSession = () => null } = deps
   const adapter = kind === 'question' ? QUESTION : APPROVAL
 
   /** token → { resolve, fail, req, messageId, askedAt } */
@@ -148,7 +149,10 @@ export function createAnswerer({ settings, deps, kind = 'approval' }) {
       }
       : null
 
-    const { subject, text, html } = adapter.render({ settings, token, req, now: now(), buttons: buttonInfo })
+    const { subject, text, html } = adapter.render({
+      settings, token, req, now: now(), buttons: buttonInfo,
+      session: describeSession(req?.agent?.session),
+    })
     await sendMail({
       ...settings.smtp,
       user: settings.user,

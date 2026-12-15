@@ -8,8 +8,8 @@
 
 - **审批**（`approval/request`）：需要你批准敏感操作时**先弹界面卡，30 秒没人动才发邮件**，回「同意 / 拒绝」即可放行或驳回。
 - **提问**（`user-questions/request`）：AI 给出选项让你选时同样先弹卡，30 秒没动才发邮件，回「1. 2」这样的行就能作答。
-- **任务结束**（`session/event` 的 `turn/end`）：每个任务收尾时发一封完成邮件，含会话名称、
-  最后一次对话答复、附件文件名；**不带附件本体**。
+- **任务结束**（`session/event` 的 `turn/end`）：每个任务收尾时发一封完成邮件，含会话名称（带最初开始时间）、
+  最后一次对话答复、附件文件名；**交付文件恰好 1–2 个时随信附上本体**（其余只列名字）。
 - **邮件待命**（完成邮件发出后 30 分钟）：这段时间里回邮件，内容会被当成一句话输入投回那个会话，
   于是任务接着跑；30 分钟没回就收摊。
 
@@ -28,12 +28,14 @@
 git clone <本仓库地址> DSH-ApproveByEmail-WhenApprovalNeeded
 cd DSH-ApproveByEmail-WhenApprovalNeeded
 cp secrets.example.json secrets.json   # 填自己的授权码与邮箱
-npm test                               # 82 项离线回归：不联网、不需要邮箱
-npm run test:buttons                   # 39 项按钮形态回归
+npm test                               # 94 项离线回归：不联网、不需要邮箱
+npm run test:buttons                   # 41 项按钮形态回归
 ```
 
 然后把插件挂到 profile 上（见 [3. 装进 DSH](#3-装进-dsh)），重启 DSH。
 `name:` / `secretsFile:` 要写**你 clone 下来的绝对路径**。
+
+---
 
 ---
 
@@ -44,7 +46,7 @@ npm run test:buttons                   # 39 项按钮形态回归
 | 有审批/提问时**先交给界面**，界面 `desktopFirstMs`（默认 30 秒）内没结论才发通知邮件 | 不改任何工具的执行权限 |
 | 轮询收件箱，认出「是你对某次请求的回复」并解析成同意 / 拒绝 / 选项 | 不注册任何给模型用的工具，模型看不见它 |
 | 界面已经点了就不发邮件（省掉一封没人要的信） | 不写入审批策略（`ask` / `never` 还是 DSH 自己管） |
-| 任务（turn）结束时发完成邮件：会话名称、最后答复、附件文件名 | 完成邮件不带附件本体；附件名也只取本轮 |
+| 任务（turn）结束时发完成邮件：会话名称（含最初开始时间）、最后答复、附件文件名 | 交付文件超过 2 个时不附本体，只列名字；消息里的 file/image 块没有磁盘路径，附不了 |
 | 完成邮件发出后开 30 分钟待命窗口，窗口里回的邮件投回会话继续跑 | 待命期不新建会话、不绕过归档门与权限策略 |
 | 邮件正文把「同意 #令牌」和「拒绝 #令牌」各自排成**一行大字**（虚线框、可整行复制），**没有任何按钮、没有任何链接** | 复制本身不产生任何结论；结论只来自你发出去的那封回信 |
 | 每次请求与结论写本地审计 JSONL | 不碰会话日志里的 `approval/asked` / `approval/decided` |
@@ -137,7 +139,7 @@ approval/request / user-questions/request 进来
   └─ session/event（post-commit，fire-and-forget）
        └─ turn/end
             ├─ 跳过：subagent、parentSession 非空、forked
-            └─ 异步发完成邮件：会话名称 + 最后一次答复 + 本轮附件文件名
+            └─ 异步发完成邮件：会话名称（含最初开始时间） + 最后一次答复 + 本轮附件文件名
 ```
 
 为什么挂 `session/event` 而不是 `agent/turn-stopping`：后者是 **serial** 事件，turn 边界会
@@ -150,7 +152,10 @@ approval/request / user-questions/request 进来
 2. 本轮助手消息里的 `file` / `image` 块（答复里带的文件）；
 3. 本轮 `present` 工具调用的 `files[].path` 的 basename（声明为交付物的文件）。
 
-完成邮件只列名字，不附文件本体；发信失败写日志和 `task-end-failed` 审计，不重试、不阻塞。
+完成邮件默认列出本轮出现过的文件名；**交付文件恰好 1–2 个时，会直接把文件本体作为附件附上**
+（只认 `present` 声明的交付物——消息里的 file/image 块没有可靠磁盘路径，附不了本体；更多/更少
+都退回只列名字。单个附件默认上限 20MB、总量硬顶 25MB，读不到或超限的自动跳过只列名字，
+任何情况下都不会因为附件问题弄丢整封通知）。发信失败写日志和 `task-end-failed` 审计，不重试、不阻塞。
 同一轮重复的 `turn/end` 按 `会话 id + 轮次` 去重。
 
 ### 邮件待命（完成邮件发出后的 30 分钟）
@@ -199,9 +204,13 @@ approval/request / user-questions/request 进来
         # 显式开关（desktopFirstMs > 0 时这两个卡其实已经被隐含打开）
         showApprovalCard: false
         showQuestionCard: false
-        # 任务结束发完成邮件（会话名 + 最后一次答复 + 附件文件名，不带附件本体）
+        # 任务结束发完成邮件（会话名含最初开始时间 + 最后一次答复 + 附件文件名）
+        # 交付文件恰好 1–2 个时直接附上本体；想只列名字就关掉：
         notifyOnTurnEnd: true
+        taskEndAttachDeliverables: true
         taskEndSubjectPrefix: "[DSH 完成]"
+        # 完成邮件的发件人显示名（审批/提问邮件仍是 displayName「DSH 审批」）
+        taskEndDisplayName: "DSH 完成"
         # 完成邮件之后的邮件待命：30 分钟内的回信当成一句话输入投回会话
         idleAfterMailMs: 1800000
         afterMailPromptPrefix: "[邮件指令]"
@@ -210,9 +219,8 @@ approval/request / user-questions/request 进来
         mailButtonMode: off
 ```
 
-装成 profile 级（全局），所以**任意工作区**的会话都生效。
-`name` 指向**你本机** `src/plugin.js` 的绝对路径（上面用 `<插件目录>` 占位），
-`secretsFile` 同理 —— 这两个都不进仓库。
+装成 profile 级（全局），所以**任意工作区**的会话都生效；插件文件本身放在
+`<插件目录>\`。
 
 **改完必须重启 DSH**（插件在 HOST 启动时装载）。重启后 HOST 日志里会出现：
 
@@ -247,7 +255,11 @@ approval/request / user-questions/request 进来
 | `confirmByEmail` | `false` | 结论落地后再回一封「已处理」（默认关，免打扰） |
 | `notifyOnTurnEnd` | `true` | 每个 turn 结束发一封完成邮件；子会话与 fork 不单独发 |
 | `taskEndSubjectPrefix` | `[DSH 完成]` | 任务结束邮件的主题前缀 |
+| `taskEndDisplayName` | `DSH 完成` | 完成邮件的发件人显示名；审批/提问邮件仍用 `displayName` |
 | `taskEndMaxReplyChars` | `0` | `0` = 答复全文；`>0` 只保留前 N 字并注明已截断 |
+| `taskEndAttachDeliverables` | `true` | 本轮交付文件（`present` 声明的）**恰好 1–2 个**时，把文件本体作为邮件附件附上；更多/更少都只列文件名 |
+| `taskEndAttachMaxBytes` | `20971520` | 单个附件上限（字节）；超限的只列名字。`0` = 不限（仍有 25MB 总量硬顶） |
+| `taskEndAttachWhitelist` | `[]` | 允许附上的扩展名（如 `[".pdf", ".docx"]`）；空 = 不限制 |
 | `auditFile` | 插件目录 `audit/audit.jsonl` | 本地审计；留空即用默认路径，写绝对路径可换位置 |
 | `timeZone` | `Asia/Shanghai` | 邮件里展示时间的时区 |
 | `mailButtonMode` | `off` | **默认纯文字：没有任何按钮、没有任何链接。** 只有显式写 `reply`（mailto 按钮）或 `copy`（网页按钮）才会出现按钮，两种都不推荐。写错了一律当 `off` |
@@ -280,6 +292,7 @@ DSH 需要你批准一次操作。
 工具：bash
 原因：grantWrite(C:\work\...)
 调用：call_abc123
+会话名称：写周报（最初开始时间：2026/11/05 09:12:40）
 会话：sess_xxx
 工作区：C:\work\...
 时间：2026-11-05 15:40:12
@@ -290,6 +303,11 @@ DSH 需要你批准一次操作。
 
 （整行复制「同意 #a1b2c3d4」粘贴进回信即可，同理「拒绝 #a1b2c3d4」。）
 ```
+
+`会话名称` 那一行是「整个对话叫什么（最初开始时间：它什么时候开始的）」，手机上不用回头猜
+这封是在替哪个会话问你。来源与完成邮件同一套：优先 DSH 的会话标题，还没生成标题时退回首条
+用户消息，时间取会话头的 `createdAt`（老会话重启后也有）。两样都取不到就少这一行，
+不会因为取不到而发不出去。**提问邮件同样带这一行。**
 
 ### 邮件正文里的两行答案（默认形态，没有任何按钮）
 
@@ -383,7 +401,7 @@ DSH 需要你批准一次操作。
 ```bash
 node tools/try-buttons.mjs            # 发一封带「直接回信」按钮的假审批，等你按发送（默认等 15 分钟）
 node tools/e2e-buttons.mjs            # 全自动：自发自收 → 开按钮页 → 证明不结算 → 回信 → 结论 → 作废（走 copy 形态）
-node test/run-button-tests.mjs        # 离线回归（39 项，不联网）
+node test/run-button-tests.mjs        # 离线回归（41 项，不联网）
 ```
 
 回复规则：
@@ -407,6 +425,10 @@ node test/run-button-tests.mjs        # 离线回归（39 项，不联网）
 DSH 需要你做一个选择。
 
 令牌：#a1b2c3d4
+会话：sess_xxx
+会话名称：写周报（最初开始时间：2026/11/05 09:12:40）
+工作区：C:\work\...
+时间：2026-11-05 15:40:12
 
 【问题 1】方案
 用哪个方案？
@@ -444,29 +466,38 @@ DSH 需要你做一个选择。
 ```
 DSH 的一个任务已结束。
 
-会话名称：写周报
+会话名称：写周报（最初开始时间：2026/11/09 13:33:12）
 会话：session-8efee44d-…
 工作区：C:\work
 轮次：第 3 轮
 结束原因：正常完成
-时间：2026-11-09 14:02:31
+时间：2026/11/09 14:02:31
 
 【最后一次对话答复】
 周报已经生成，共 3 个章节，文件放在 C:\work\out\周报.docx。
 
 【附件文件名】
-（本邮件不带附件本体，只列名字）
+（1 个交付文件已作为附件附上；其余文件只列名字）
 · 输入数据.xlsx（用户附件）
-· 周报.docx（交付文件）
+· 周报.docx（交付文件，已附上）
+
+（附件名只统计本轮出现的文件；会话名称旁是整个对话最初开始的时间）
 ```
 
 说明：
 
-- **不带附件本体**（按需求），只列本轮出现过的文件名；最多 50 个，按名字去重。
+- **交付文件恰好 1–2 个时直接附上本体**（邮件里能看到真的附件，手机上也能直接打开）；
+  这轮有 3 个以上交付文件、或者 `taskEndAttachDeliverables: false` 时，才回到只列名字的形态。
+  文件名列表还是只列本轮出现过的；最多 50 个，按名字去重。
 - 没有附件时写「（无）」；本轮没有文字答复（例如全是工具调用）时写「（本轮没有文字答复）」。
 - 结束原因会翻成人话：正常完成 / 已中止（含原因）/ 被阻塞 / 出错（含错误信息）/
   达到长度上限 / 被打断；`forked` 不通知（分叉不算任务完成）。
 - 会话名称优先取 DSH 的会话标题；标题还没生成时用本轮/历史首条用户消息的首行兜底。
+- **最初开始时间**跟在会话名称后面，指的是**整个对话**第一次开始的时间（不是本轮的时间，
+  本轮时间看下面那行「时间」）。取值三级兜底：会话头 `createdAt`（重启恢复的老会话也有）
+  → 首条事件的时间戳 → 都没有就写邮件发送时间，任何情况下都不会让邮件发不出去。
+- 发件人显示名：完成邮件用 `taskEndDisplayName`（默认 `DSH 完成`）；审批/提问邮件仍是
+  `displayName`（默认 `DSH 审批`），两类邮件在手机上一眼可分。
 
 ### 待命期的回信怎么写
 
@@ -503,8 +534,8 @@ DSH 的一个任务已结束。
 6. **这等于开了一条远程放行通道**：邮箱被人拿到 = 本机被放行。请给邮箱开二次验证，授权码单独保管，
    `secrets.json` 不要进任何仓库、不要发群里。
 7. 授权码只写在 `secrets.json`，不进 `cordis.patch.yml`；日志里只出现掩码。
-8. **任务结束邮件会把答复正文和附件文件名发到 `to`**（附件本体不出本机）。如果不希望答复离开本机，
-   把 `notifyOnTurnEnd` 设为 `false`；这封邮件不参与任何放行判定，只是通知。
+8. **任务结束邮件会把答复正文、附件文件名（以及小文件交付物）发到 `to`**。如果不希望交付文件离开本机，
+   把 `taskEndAttachDeliverables` 设为 `false`（或整体 `notifyOnTurnEnd: false`）；这封邮件不参与任何放行判定，只是通知。
 9. **待命窗口等于开了一条远程输入通道**：窗口期内你能发信 = 你能让那个会话继续干活。
    范围被卡在「已经存在于本机的、正在待命的顶层会话」，不新建会话、不绕过归档门与权限策略；
    不想要就把 `idleAfterMailMs` 设成 `0`，或把 `allowMailCommands` 关掉。
@@ -525,24 +556,25 @@ DSH 的一个任务已结束。
 
 ## 8. 验证状态
 
-**离线回归：82 项全过**（`node test/run-tests.mjs`）。覆盖 MIME 编解码、
+**离线回归：94 项全过**（`node test/run-tests.mjs`）。覆盖 MIME 编解码、
+**MIME 附件（multipart/mixed、中文文件名 RFC5987、字节完整性、ASCII 名不写 filename*）**、
 回复判定（同意 / 拒绝 / 不同意 / 引用隔离 / 令牌不符 / 双结论 / 主题判定）、
 **提问的邮件渲染与答案解析（题号、选项原文、自定义、多选、跳题、答非所问）**、配置校验、
 假 SMTP 发信、假 IMAP 增量收信（含 163 必需的 ID 命令、以及「服务端不给 UIDNEXT」的兜底）、
-**任务结束通知（本轮事件切片、最后答复、附件名去重、present 交付文件、子会话 / 分叉 / 开关跳过、
+**任务结束通知（本轮事件切片、最后答复、附件名去重、present 交付文件、会话最初开始时间的三级兜底、交付文件 1–2 个随信附上、发件人显示名 `taskEndDisplayName`、会话名称先于会话编码的顺序钉死、子会话 / 分叉 / 开关跳过、
 重复 `turn/end` 去重、邮件正文与截断）**、六条端到端（审批邮件先到、界面前点、发信失败不误放行、
 仅通知模式、**提问邮件答完返回完整答案批次**、**审批默认不弹卡**），
 **桌面优先（界面先答则一封不发、到点才发、没有界面可点时立刻发、`desktopFirstMs: 0` 回到旧行为）**，
 **邮件待命（窗口内命令投回会话、带令牌的不抢、过期不投、子会话不开、同会话顺延、发信失败不开窗口）**，
 以及一组**照抄实测邮件**的用例（见下）。
 
-> 这一版的离线回归是**在本地 node 24 上跑的真实输出**：`通过 82 项，失败 0 项 / 全部通过`
-> （另有 `node test/run-button-tests.mjs` 的 39 项，全部通过）。
+> 这一版的离线回归是**在本地 node 24 上跑的真实输出**：`通过 94 项，失败 0 项 / 全部通过`
+> （另有 `node test/run-button-tests.mjs` 的 41 项，全部通过）。
 > 但「待命期投递」用的是 DSH 的 `ctx.sessionController.prompt`，**真机没验过**：
 > 那需要重启 DSH 后跑一次真实收尾 + 回信。下面三条真机验收是**加这个功能之前**的，
 > 它们证明的是审批 / 提问 / 完成邮件那三条老链路，不包含新加的两条时间窗。
 
-**真机验收 ①（命令行直连，真实 163 邮箱 A → B）：全链路跑通。**
+**真机验收 ①（命令行直连，2026-11-05，sender@example.com → approver@example.com）：全链路跑通。**
 
 ```
 [SMTP] 已投递（637ms）   主题：[DSH 审批] #40c10f69 需要你批准：probe-mail
@@ -581,7 +613,7 @@ DSH 的一个任务已结束。
 
 真机暴露并修掉了四个只有真邮件才会出现的问题，每个都补了回归用例：
 
-1. **账号名写错一位就全线 535**。`sender@example.com` 与 `sendr@example.com` 只差一个 `e`，
+1. **账号名写错一位就全线 535**。`sendr@example.com` 与 `sender@example.com` 只差一个 `k`，
    前者 SMTP 回 `535 authentication failed`、IMAP 回 `NO LOGIN Login error or password error`，
    而两者用的是同一把授权码 —— 所以「协议三步都走完才拒」基本就是账号名或授权码的问题。
 2. **163 不返回 UIDNEXT**：`SELECT` 里没有 `[UIDNEXT n]`，`STATUS (UIDNEXT)` 也只回 `MESSAGES`。
@@ -615,16 +647,18 @@ DSH 的一个任务已结束。
    避免一次任务炸出好几封；父任务收尾时统一通知。
 9. **附件文件名来源有限**：只认本轮用户/助手消息里的 `file` / `image` 块，以及 `present` 工具声明的
    `files[].path`。用 shell 直接写文件但没走 `present` 的，插件没有可靠来源，不会凭空列出来。
-10. **答复只取本轮最后一条带文字的 assistant 消息**；纯工具轮次会写「（本轮没有文字答复）」，
+10. **随信附上的本体只限 `present` 交付文件**：消息里的 file/image 块没有可靠磁盘路径，永远不会附本体。
+    交付文件 ≥3 个、读不到、超限、不在白名单时，一律退化成只列名字。
+11. **答复只取本轮最后一条带文字的 assistant 消息**；纯工具轮次会写「（本轮没有文字答复）」，
     不会回退到上一轮的内容。
-11. **任务结束发信失败不重试**：只写日志与 `task-end-failed` 审计。完成通知是尽力而为，
+12. **任务结束发信失败不重试**：只写日志与 `task-end-failed` 审计。完成通知是尽力而为，
     不能因为它联网失败去影响已经结束的任务。
-12. **待命期的投递依赖 `ctx.sessionController`**：本部署里有；没有它的部署里窗口照开但投不进去，
+13. **待命期的投递依赖 `ctx.sessionController`**：本部署里有；没有它的部署里窗口照开但投不进去，
     日志会写「本部署没有 sessionController」。命令是当**用户消息**投进去的（`source.kind = 'user'`），
     所以模型看到的跟你自己打字没区别 —— 它会照常调用工具、照常要审批。
-13. **待命期投递没有令牌**：一旦会话已经恢复，那封邮件就完成使命了；重复投递会被
+14. **待命期投递没有令牌**：一旦会话已经恢复，那封邮件就完成使命了；重复投递会被
     `requestId` 去重挡住（同一条命令不会跑两遍），但**不同**邮件会各跑一遍。
-14. **窗口不分会话新旧**：只要那个顶层会话还在（冷热都行），回信就投给它；归档会话会被 DSH 自己拦下。
+15. **窗口不分会话新旧**：只要那个顶层会话还在（冷热都行），回信就投给它；归档会话会被 DSH 自己拦下。
 
 ## 10. 文件
 
@@ -635,7 +669,7 @@ DSH 的一个任务已结束。
 | [src/followup.mjs](src/followup.mjs) | 邮件待命：完成邮件后的窗口、认出命令邮件、投回会话（`sessionController.prompt`） |
 | [src/config.mjs](src/config.mjs) | 配置归一化（含 secrets 文件） |
 | [src/notify.mjs](src/notify.mjs) | 审批通知邮件文案（纯文本 + HTML） |
-| [src/task-end.mjs](src/task-end.mjs) | 任务结束通知：切本轮事件、取最后答复、收集附件文件名、发信与去重 |
+| [src/task-end.mjs](src/task-end.mjs) | 任务结束通知：切本轮事件、取最后答复与开始时间、收集附件文件名、挑选并装载交付文件、发信与去重 |
 | [src/decision.mjs](src/decision.mjs) | 审批的两道筛子：只看 header → 解正文出结论；待命期的 `screenCommandHeaders`（不要求是回复） |
 | [src/questions.mjs](src/questions.mjs) | 提问的邮件渲染（题号/选项）与回复解析（序号/原文/自定义/多选/跳题） |
 | [src/token.mjs](src/token.mjs) | 一次性令牌生成与抽取 |
@@ -643,14 +677,9 @@ DSH 的一个任务已结束。
 | [src/mail-smtp.mjs](src/mail-smtp.mjs) | 零依赖 SMTP（465 隐式 TLS / STARTTLS / AUTH LOGIN→PLAIN） |
 | [src/mail-imap.mjs](src/mail-imap.mjs) | 零依赖 IMAP（含 163 必需的 ID 命令、UID 水位线、断线重连） |
 | [src/socket.mjs](src/socket.mjs) | 共用的 TCP/TLS 行读取器（按字节，字面量安全） |
-| [test/run-tests.mjs](test/run-tests.mjs) | 82 项离线回归 |
-| [test/run-button-tests.mjs](test/run-button-tests.mjs) | 39 项按钮形态离线回归 |
+| [test/run-tests.mjs](test/run-tests.mjs) | 94 项离线回归 |
+| [test/run-button-tests.mjs](test/run-button-tests.mjs) | 41 项按钮形态离线回归 |
 | [test/servers.mjs](test/servers.mjs) | 假 SMTP / 假 IMAP 服务端 |
-| [src/button.mjs](src/button.mjs) | 邮件按钮（`reply` / `copy`，默认关；纯文字形态不监听任何端口） |
-| [src/audit.mjs](src/audit.mjs) | 本地审计 JSONL 追加 |
 | [tools/probe-mail.mjs](tools/probe-mail.mjs) | 真实邮箱连通性诊断 |
-| [tools/try-buttons.mjs](tools/try-buttons.mjs) | 发一封带按钮的假审批，手工回信试一遍 |
-| [tools/e2e-buttons.mjs](tools/e2e-buttons.mjs) | 全自动端到端：自发自收 → 打开按钮页 → 回信 → 出结论 |
 | [examples/cordis.patch.snippet.yml](examples/cordis.patch.snippet.yml) | 装配片段 |
-| [secrets.example.json](secrets.example.json) | 配置模板，复制成 `secrets.json` 再填 |
-| `secrets.json` | 授权码（唯一存放处，**已在 `.gitignore` 里，勿提交**） |
+| `secrets.json` | 授权码（唯一存放处，勿提交） |

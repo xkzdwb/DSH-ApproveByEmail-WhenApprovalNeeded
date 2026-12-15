@@ -42,6 +42,21 @@ export function requestContext(req) {
 }
 
 /**
+ * 「会话名称（最初开始时间：…）」这一行 —— 审批/提问邮件里带上它，
+ * 手机上就知道这封是在替哪个对话问你。会话名与时间由 plugin.js 的 describeSession
+ * 取好传进来（标题服务 + startedAtOf），这里只管排版。
+ * @param session - { title, startedAt }，或 null / 取不到。
+ * @param timeZone - 配置时区。
+ * @returns `写周报（最初开始时间：2026/11/09 13:33:12）`；一样都没有时返回 null（邮件少一行而已）。
+ */
+export function sessionNameLine(session, timeZone) {
+  const title = String(session?.title ?? '').trim()
+  const startedAt = session?.startedAt instanceof Date ? session.startedAt : null
+  if (title === '' && startedAt === null) return null
+  return `${title === '' ? '（未命名会话）' : title}（最初开始时间：${startedAt === null ? '（未知）' : formatTime(startedAt, timeZone)}）`
+}
+
+/**
  * 造一个 mailto: 链接 —— 点开就是「已经填好正文的回信」。
  *
  * 只有显式启用 reply 形态才会用到它。关键点：主题必须带 `Re:`。回复的认定
@@ -83,12 +98,14 @@ function copyLine(text) {
  * @param options.token - 一次性令牌（不带 `#`）。
  * @param options.req - approval/request 的请求对象。
  * @param options.now - 当前时间。
+ * @param options.session - 可选：{ title, startedAt }（会话名 + 整个对话最初开始的时间）。
  * @param options.buttons - 可选：copy 模式用 { allowUrl?, denyUrl? }。默认形态（off）用不到。
  * @returns { subject, text, html }
  */
-export function buildNotification({ settings, token, req, now = new Date(), buttons = null }) {
+export function buildNotification({ settings, token, req, now = new Date(), session = null, buttons = null }) {
   const info = requestContext(req)
   const time = formatTime(now, settings.timeZone)
+  const sessionLine = sessionNameLine(session, settings.timeZone)
   const marked = `#${token}`
   const subject = `${settings.subjectPrefix} ${marked} 需要你批准：${info.tool}`
 
@@ -117,6 +134,7 @@ export function buildNotification({ settings, token, req, now = new Date(), butt
     `工具：${info.tool}`,
     `原因：${info.reason}`,
     `调用：${info.callId}`,
+    ...(sessionLine === null ? [] : [`会话名称：${sessionLine}`]),
     `会话：${info.sessionId}`,
     `工作区：${info.workspace}`,
     `时间：${time}`,
@@ -144,6 +162,7 @@ export function buildNotification({ settings, token, req, now = new Date(), butt
     ['工具', info.tool],
     ['原因', info.reason],
     ['调用', info.callId],
+    ...(sessionLine === null ? [] : [['会话名称', sessionLine]]),
     ['会话', info.sessionId],
     ['工作区', info.workspace],
     ['时间', time],

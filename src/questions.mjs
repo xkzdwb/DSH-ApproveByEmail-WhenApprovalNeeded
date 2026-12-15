@@ -8,7 +8,7 @@
 //         跳过的题给 { id, selected: [] }。
 import { parseHeaders, parseMessage, extractNewText } from './mime.mjs'
 import { extractTokens } from './token.mjs'
-import { requestContext } from './notify.mjs'
+import { requestContext, sessionNameLine } from './notify.mjs'
 
 /** 按配置时区格式化时间。 */
 function formatTime(date, timeZone) {
@@ -58,11 +58,13 @@ export function normalizeQuestions(request) {
  * @param options.token - 一次性令牌（不带 `#`）。
  * @param options.request - user-questions/request 的请求对象。
  * @param options.now - 当前时间。
+ * @param options.session - 可选：{ title, startedAt }（会话名 + 整个对话最初开始的时间）。
  * @returns { subject, text, html }
  */
-export function buildQuestionMail({ settings, token, request, now = new Date() }) {
+export function buildQuestionMail({ settings, token, request, now = new Date(), session = null }) {
   const questions = normalizeQuestions(request)
   const info = requestContext(request)
+  const sessionLine = sessionNameLine(session, settings.timeZone)
   const marked = `#${token}`
   const title = questions.length === 0 ? '需要你选择' : questionTitle(questions[0], 0)
   const subject = `${settings.questionSubjectPrefix} ${marked} 需要你选择：${title}`
@@ -72,6 +74,7 @@ export function buildQuestionMail({ settings, token, request, now = new Date() }
     'DSH 需要你做一个选择。',
     '',
     `令牌：${marked}`,
+    ...(sessionLine === null ? [] : [`会话名称：${sessionLine}`]),
     `会话：${info.sessionId}`,
     `工作区：${info.workspace}`,
     `时间：${time}`,
@@ -128,7 +131,7 @@ export function buildQuestionMail({ settings, token, request, now = new Date() }
     '<div style="font-family:-apple-system,Segoe UI,Microsoft YaHei,sans-serif;font-size:14px;line-height:1.7;color:#222">',
     '<p>DSH 需要你做一个选择。</p>',
     `<p style="font-size:20px;font-weight:700;letter-spacing:1px">令牌：${marked}</p>`,
-    `<div style="color:#666;font-size:12px">会话：${escapeHtml(info.sessionId)}｜工作区：${escapeHtml(info.workspace)}｜${escapeHtml(time)}</div>`,
+    `<div style="color:#666;font-size:12px">${sessionLine === null ? '' : `${escapeHtml(`会话名称：${sessionLine}`)}｜`}会话：${escapeHtml(info.sessionId)}｜工作区：${escapeHtml(info.workspace)}｜${escapeHtml(time)}</div>`,
     blocks,
     '<hr style="border:none;border-top:1px solid #eee;margin:16px 0">',
     '<p><b>直接回复本邮件，每行一题：</b><br>',

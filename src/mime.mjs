@@ -101,20 +101,94 @@ export function newMessageId(domain) {
   return `<dsh-approval-${randomUUID()}@${domain}>`
 }
 
+/** base64 按 76 列折行（正文与附件通用）。 */
+function base64Wrap(buffer) {
+  return buffer.toString('base64').replace(/(.{76})/g, '$1\r\n')
+}
+
 /** base64 正文按 76 列折行。 */
 function base64Body(text) {
-  const encoded = Buffer.from(text, 'utf8').toString('base64')
-  return encoded.replace(/(.{76})/g, '$1\r\n')
+  return base64Wrap(Buffer.from(text, 'utf8'))
+}
+
+/** 常见扩展名 → MIME 类型；认不出一律 application/octet-stream。 */
+const CONTENT_TYPES = {
+  pdf: 'application/pdf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  json: 'application/json',
+  xml: 'application/xml',
+  yaml: 'application/yaml',
+  yml: 'application/yaml',
+  html: 'text/html',
+  zip: 'application/zip',
+  '7z': 'application/x-7z-compressed',
+  gz: 'application/gzip',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  mp3: 'audio/mpeg',
+  mp4: 'video/mp4',
+}
+
+/** 按文件名猜 MIME 类型。 */
+export function contentTypeFor(name) {
+  const base = String(name ?? '').trim()
+  const dot = base.lastIndexOf('.')
+  if (dot < 0 || dot === base.length - 1) return 'application/octet-stream'
+  const ext = base.slice(dot + 1).toLowerCase()
+  return CONTENT_TYPES[ext] ?? 'application/octet-stream'
+}
+
+/** ASCII 文件名兜底：非 ASCII / 控制字符 / 引号反斜杠都换成下划线。 */
+function asciiFilename(name) {
+  return String(name ?? '')
+    .replace(/[^\x20-\x7E]/g, '_')
+    .replace(/["\\]/g, '_')
+    .trim()
+}
+
+/** RFC 5987 的 filename*=UTF-8''…（纯 ASCII 名返回空串，用不着它）。 */
+function filenameStar(name) {
+  const value = String(name ?? '').trim()
+  if (value === '' || /^[\x20-\x7E]*$/.test(value)) return ''
+  return `UTF-8''${encodeURIComponent(value)}`
 }
 
 /**
- * 拼一封 multipart/alternative 邮件。
- * @param options - { from, fromName, to, subject, text, html, messageId, date, extraHeaders }
+ * 拼一封邮件：不带附件时是 multipart/alternative（和旧版逐字节一致）；
+ * 带附件时外套一层 multipart/mixed，正文 alternative + 每个附件一个 base64 part。
+ * @param options - { from, fromName, to, subject, text, html, messageId, date, extraHeaders, attachments }
+ * @param options.attachments - [{ name, contentType, content(Buffer) }]，可选。
  * @returns 完整的 RFC5322 文本（CRLF 行尾，可直接 DATA 发送）。
  */
-export function buildMail({ from, fromName, to, subject, text, html, messageId, date = new Date(), extraHeaders = {} }) {
-  const boundary = `dsh-${randomUUID()}`
-  const lines = [
+export function buildMail({ from, fromName, to, subject, text, html, messageId, date = new Date(), extraHeaders = {}, attachments = [] }) {
+  const altBoundary = `dsh-${randomUUID()}`
+  const altParts = [
+    `--${altBoundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    base64Body(text),
+    `--${altBoundary}`,
+    'Content-Type: text/html; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    base64Body(html ?? `<pre>${text.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])}</pre>`),
+    `--${altBoundary}--`,
+    '',
+  ]
+  const headLines = [
     `From: ${fromName ? `${encodeHeader(fromName)} <${from}>` : from}`,
     `To: ${to}`,
     `Subject: ${encodeHeader(subject)}`,
@@ -122,22 +196,43 @@ export function buildMail({ from, fromName, to, subject, text, html, messageId, 
     `Message-ID: ${messageId}`,
     'MIME-Version: 1.0',
     ...Object.entries(extraHeaders).map(([key, value]) => `${key}: ${value}`),
-    `Content-Type: multipart/alternative; boundary="${boundary}"`,
-    '',
-    `--${boundary}`,
-    'Content-Type: text/plain; charset="UTF-8"',
-    'Content-Transfer-Encoding: base64',
-    '',
-    base64Body(text),
-    `--${boundary}`,
-    'Content-Type: text/html; charset="UTF-8"',
-    'Content-Transfer-Encoding: base64',
-    '',
-    base64Body(html ?? `<pre>${text.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])}</pre>`),
-    `--${boundary}--`,
-    '',
   ]
-  return lines.join('\r\n')
+
+  const files = Array.isArray(attachments) ? attachments.filter((file) => file && file.content !== undefined) : []
+  if (files.length === 0) {
+    return [...headLines, `Content-Type: multipart/alternative; boundary="${altBoundary}"`, '', ...altParts].join('\r\n')
+  }
+
+  const mixedBoundary = `dsh-mixed-${randomUUID()}`
+  const attachmentParts = files.flatMap((file, index) => {
+    const fallback = asciiFilename(file.name) || `attachment-${index + 1}`
+    const encoded = filenameStar(file.name)
+    const disposition = encoded === ''
+      ? `Content-Disposition: attachment; filename="${fallback}"`
+      : `Content-Disposition: attachment; filename="${fallback}"; filename*=${encoded}`
+    const content = Buffer.isBuffer(file.content) ? file.content : Buffer.from(String(file.content ?? ''), 'utf8')
+    return [
+      `--${mixedBoundary}`,
+      `Content-Type: ${String(file.contentType || 'application/octet-stream')}; name="${fallback}"`,
+      'Content-Transfer-Encoding: base64',
+      disposition,
+      '',
+      base64Wrap(content),
+    ]
+  })
+
+  return [
+    ...headLines,
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+    '',
+    `--${mixedBoundary}`,
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    '',
+    ...altParts,
+    ...attachmentParts,
+    `--${mixedBoundary}--`,
+    '',
+  ].join('\r\n')
 }
 
 /**

@@ -40,7 +40,7 @@ const base64 = (text) => Buffer.from(text, 'utf8').toString('base64')
 export async function sendMail({
   host, port, secure = true, starttls = false,
   user, pass, from, fromName, to, subject, text, html,
-  messageId, extraHeaders = {}, log = () => {},
+  messageId, extraHeaders = {}, attachments = [], log = () => {},
 }) {
   let socket = await connectSocket({ host, port, secure })
   let reader = createReader(socket, 'smtp')
@@ -78,7 +78,7 @@ export async function sendMail({
     await command(socket, reader, `${label} RCPT TO`, `RCPT TO:<${to}>`)
     await command(socket, reader, `${label} DATA`, 'DATA')
 
-    const mail = buildMail({ from, fromName, to, subject, text, html, messageId, extraHeaders })
+    const mail = buildMail({ from, fromName, to, subject, text, html, messageId, extraHeaders, attachments })
     // 行首的 `.` 要转义（base64 正文里不会出现，但正文换行处仍按规范处理）。
     const stuffed = mail.replace(/\r?\n\./g, '\r\n..')
     const terminator = stuffed.endsWith('\r\n') ? '' : '\r\n'

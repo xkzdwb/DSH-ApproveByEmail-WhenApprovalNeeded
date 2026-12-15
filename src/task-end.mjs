@@ -1,13 +1,21 @@
-// 任务结束通知：turn/end 提交后发一封「会话名称 + 最后一次答复 + 附件文件名」的邮件。
+// 任务结束通知：turn/end 提交后发一封「会话名称（含最初开始时间）+ 最后一次答复 + 附件文件名」的邮件。
 // 只读会话日志，不参与审批；发信失败只写日志/审计，绝不影响任务收尾。
 //
 // 为什么挂在 session/event（post-commit, emit）而不是 agent/turn-stopping（serial）：
 // 前者在日志提交后异步通知，SMTP 慢也不会拖住 turn 边界；后者会被 await，网络一抖就卡收尾。
 import { appendAudit } from './audit.mjs'
-import { newMessageId } from './mime.mjs'
+import { newMessageId, contentTypeFor } from './mime.mjs'
+import { readFileSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 /** 单封邮件最多列多少个附件名（避免异常会话把正文撑爆）。 */
 const MAX_ATTACHMENTS = 50
+/** 作为邮件附件时最多带几个交付文件（只挑 present 声明的交付物）。 */
+export const MAX_EMBEDDED_ATTACHMENTS = 2
+/** 所有附件加起来的硬上限（字节）。163 的总限约 50MB，base64 还要膨胀 4/3，留足余量。 */
+const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024
+/** 当前时间超过这个长度就不再挑选新文件（防异常会话把装附件拖成无底洞）。 */
+const ATTACHMENT_LOAD_BUDGET_MS = 3000
 
 /** 取消息里的纯文本（reasoning、tool-call 都不算答复）。 */
 function textOfMessage(message) {
@@ -33,6 +41,28 @@ function shorten(text, max) {
   const value = String(text ?? '').replace(/\s+/g, ' ').trim()
   if (value.length <= max) return value
   return `${value.slice(0, Math.max(0, max - 1))}…`
+}
+
+/** 会话最初开始时间：优先 header.createdAt（毫秒），退回首条事件的 time。 */
+export function startedAtOf(session) {
+  const headerCreated = Number(session?.header?.createdAt)
+  if (Number.isFinite(headerCreated) && headerCreated > 0) {
+    return new Date(headerCreated < 1e12 ? headerCreated * 1000 : headerCreated)
+  }
+  try {
+    const own = session?.ownEvents?.()
+    if (Array.isArray(own)) {
+      for (const event of own) {
+        const time = Number(event?.time)
+        if (Number.isFinite(time) && time > 0) {
+          return new Date(time < 1e12 ? time * 1000 : time)
+        }
+      }
+    }
+  } catch {
+    // 取不到就用当前时间兜底：这只是装饰字段，不能让邮件因为少个时间发不出去。
+  }
+  return new Date()
 }
 
 /**
@@ -105,11 +135,96 @@ function addAttachment(list, seen, name, kind) {
 }
 
 /**
+ * 挑出本轮「值得直接附上」的交付文件名（含路径）。
+ * 只认 present 声明的交付物 —— 消息里的 file/image 块没有可靠的磁盘路径，附不了本体。
+ * 规则：交付文件恰好 1–2 个时全部入选；更多或没有时一个都不附（退回只列名字）。
+ * @param events - 本轮事件。
+ * @returns [{ name, path }]。
+ */
+export function pickEmbeddableDeliverables(events) {
+  const deliverables = []
+  const seen = new Set()
+  for (const event of events) {
+    if (event?.type !== 'tool/call' || !isPresentTool(event.data?.name)) continue
+    const args = parseArguments(event.data?.arguments)
+    const files = Array.isArray(args?.files) ? args.files : []
+    for (const file of files) {
+      const path = String(file?.path ?? '').trim()
+      const name = fileName(path)
+      if (path === '' || name === '') continue
+      const key = path.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      deliverables.push({ name, path })
+    }
+  }
+  if (deliverables.length === 0 || deliverables.length > MAX_EMBEDDED_ATTACHMENTS) return []
+  return deliverables
+}
+
+/** 扩展名是否在白名单里（没配白名单 = 不限制）。 */
+function whitelisted(name, whitelist) {
+  if (whitelist.length === 0) return true
+  const base = String(name ?? '').toLowerCase()
+  return whitelist.some((ext) => base.endsWith(ext.startsWith('.') ? ext : `.${ext}`))
+}
+
+/**
+ * 把挑选出的交付文件读成附件。任何一步失败都降级成不附（正文照列文件名），
+ * 绝不让附件问题弄丢整封完成通知。
+ * @param deliverables - pickEmbeddableDeliverables() 的产物。
+ * @param settings - 有效配置。
+ * @param log - 日志函数。
+ * @returns [{ name, contentType, content(Buffer) }]
+ */
+export function loadAttachments(deliverables, settings, log = () => {}) {
+  if (!Array.isArray(deliverables) || deliverables.length === 0) return []
+  const maxBytes = Number(settings?.taskEndAttachMaxBytes ?? 0)
+  const whitelist = Array.isArray(settings?.taskEndAttachWhitelist) ? settings.taskEndAttachWhitelist : []
+  const attachments = []
+  let total = 0
+  const budgetEnd = Date.now() + ATTACHMENT_LOAD_BUDGET_MS
+
+  for (const item of deliverables) {
+    if (!whitelisted(item.name, whitelist)) {
+      log(`交付文件 ${item.name} 不在 taskEndAttachWhitelist 里，只列文件名`)
+      continue
+    }
+    let size = 0
+    try {
+      size = statSync(item.path).size
+    } catch {
+      log(`交付文件读不到（${item.path}），只列文件名`)
+      continue
+    }
+    if (maxBytes > 0 && size > maxBytes) {
+      log(`交付文件 ${item.name} 有 ${size} 字节，超过 taskEndAttachMaxBytes=${maxBytes}，只列文件名`)
+      continue
+    }
+    if (total + size > MAX_TOTAL_ATTACHMENT_BYTES) {
+      log(`附件总量超过 ${MAX_TOTAL_ATTACHMENT_BYTES} 字节上限，${item.name} 只列文件名`)
+      continue
+    }
+    if (Date.now() > budgetEnd) {
+      log('装附件超时，剩余文件只列文件名')
+      continue
+    }
+    try {
+      attachments.push({ name: item.name, contentType: contentTypeFor(item.name), content: readFileSync(item.path) })
+      total += size
+    } catch (error) {
+      log(`交付文件读取失败（${item.path}），只列文件名：${error?.message ?? error}`)
+    }
+  }
+  return attachments
+}
+
+/**
  * 收集一轮的答复与附件文件名。
  * 附件 = 本轮消息里的 file / image 块（用户附件、答复附件） + present 工具声明的交付文件。
  * @param session - Session。
  * @param endEvent - turn/end 事件。
- * @returns { sessionId, cwd, turn, reason, reply, attachments, eventSeq }
+ * @returns { sessionId, cwd, turn, reason, reply, attachments, eventSeq, startedAt }
  */
 export function collectTurnReport(session, endEvent) {
   const events = eventsForTurn(session, endEvent)
@@ -161,6 +276,7 @@ export function collectTurnReport(session, endEvent) {
     reply,
     attachments,
     eventSeq: endEvent?.seq,
+    startedAt: startedAtOf(session),
   }
 }
 
@@ -236,19 +352,21 @@ function escapeHtml(text) {
 }
 
 /**
- * 拼任务结束邮件（纯文本 + HTML，不带任何附件本体）。
+ * 拼任务结束邮件（纯文本 + HTML；交付文件有时会作为附件本体附上）。
  * @param options.settings - readSettings() 的产物。
  * @param options.title - 会话名称。
  * @param options.report - collectTurnReport() 的产物。
  * @param options.now - 当前时间。
+ * @param options.embedded - 已作为附件附上的文件名数组（可选）。
  * @returns { subject, text, html }
  */
-export function buildTaskEndMail({ settings, title, report, now = new Date() }) {
+export function buildTaskEndMail({ settings, title, report, now = new Date(), embedded = [] }) {
   const displayTitle = String(title ?? '').trim() || '未命名会话'
   const subject = `${settings.taskEndSubjectPrefix ?? '[DSH 完成]'} ${shorten(displayTitle, 80)} 任务结束`
   const reason = describeEndReason(report?.reason)
   const attachments = Array.isArray(report?.attachments) ? report.attachments : []
   const fullReply = String(report?.reply ?? '').trim() || '（本轮没有文字答复）'
+  const embeddedNames = Array.isArray(embedded) ? embedded.map((item) => String(item)) : []
 
   const max = Number(settings.taskEndMaxReplyChars ?? 0)
   let reply = fullReply
@@ -256,12 +374,18 @@ export function buildTaskEndMail({ settings, title, report, now = new Date() }) 
     reply = `${fullReply.slice(0, max)}\n\n……（已截断，原文共 ${fullReply.length} 字；完整答复请在 DSH 会话里查看）`
   }
 
+  const isEmbedded = (name) => embeddedNames.some((item) => item.toLowerCase() === String(name).toLowerCase())
   const attachmentLines = attachments.length > 0
-    ? attachments.map((item) => `· ${item.name}（${item.kind}）`)
+    ? attachments.map((item) => `· ${item.name}（${item.kind}${isEmbedded(item.name) ? '，已附上' : ''}）`)
     : ['（无）']
 
+  const attachNote = embeddedNames.length > 0
+    ? `（${embeddedNames.length} 个交付文件已作为附件附上；其余文件只列名字）`
+    : '（本邮件不带附件本体，只列名字）'
+
+  const startedAt = report?.startedAt instanceof Date ? report.startedAt : (now instanceof Date ? now : new Date())
   const rows = [
-    ['会话名称', displayTitle],
+    ['会话名称', `${displayTitle}（最初开始时间：${formatTime(startedAt, settings.timeZone)}）`],
     ['会话', report?.sessionId ?? '（未知会话）'],
     ...(report?.cwd ? [['工作区', report.cwd]] : []),
     ...(report?.turn === undefined ? [] : [['轮次', `第 ${report.turn} 轮`]]),
@@ -278,8 +402,10 @@ export function buildTaskEndMail({ settings, title, report, now = new Date() }) 
     reply,
     '',
     '【附件文件名】',
-    '（本邮件不带附件本体，只列名字）',
+    attachNote,
     ...attachmentLines,
+    '',
+    '（附件名只统计本轮出现的文件；会话名称旁是整个对话最初开始的时间）',
   ].join('\n')
 
   const html = [
@@ -290,9 +416,11 @@ export function buildTaskEndMail({ settings, title, report, now = new Date() }) 
     '</table>',
     '<p style="margin-top:16px"><b>【最后一次对话答复】</b></p>',
     `<div style="white-space:pre-wrap;border-left:3px solid #ddd;padding-left:10px">${escapeHtml(reply)}</div>`,
-    '<p style="margin-top:16px"><b>【附件文件名】</b><br><span style="color:#666;font-size:12px">本邮件不带附件本体，只列名字</span></p>',
+    '<p style="margin-top:16px"><b>【附件文件名】</b><br><span style="color:#666;font-size:12px">',
+    escapeHtml(attachNote.slice(1, -1)),
+    '</span></p>',
     attachments.length > 0
-      ? `<ul>${attachments.map((item) => `<li>${escapeHtml(item.name)}（${escapeHtml(item.kind)}）</li>`).join('')}</ul>`
+      ? `<ul>${attachments.map((item) => `<li>${escapeHtml(item.name)}（${escapeHtml(item.kind)}${isEmbedded(item.name) ? '，已附上' : ''}）</li>`).join('')}</ul>`
       : '<p style="color:#666">（无）</p>',
     '</div>',
   ].join('\n')
@@ -337,23 +465,38 @@ export function createTaskEndNotifier({ settings, deps, resolveTitle = fallbackT
     const domain = String(settings.address ?? '').split('@')[1] || 'localhost'
     const messageId = newMessageId(domain)
 
+    // 交付文件 1–2 个时直接附上本体；失败/超限/关开关都退回只列名字。
+    let embedded = []
+    let attachmentsData = []
+    if (settings.taskEndAttachDeliverables === true) {
+      try {
+        const deliverables = pickEmbeddableDeliverables(eventsForTurn(session, endEvent))
+        attachmentsData = loadAttachments(deliverables, settings, log)
+        embedded = attachmentsData.map((item) => item.name)
+      } catch (error) {
+        log(`装载交付文件失败（忽略，只列文件名）：${error?.message ?? error}`)
+      }
+    }
+
     try {
-      const { subject, text, html } = buildTaskEndMail({ settings, title, report, now: now() })
+      const { subject, text, html } = buildTaskEndMail({ settings, title, report, now: now(), embedded })
       await sendMail({
         ...settings.smtp,
         user: settings.user,
         pass: settings.authCode,
         from: settings.address,
-        fromName: settings.displayName,
+        fromName: settings.taskEndDisplayName,
         to: settings.to,
         subject,
         text,
         html,
         messageId,
+        attachments: attachmentsData,
         extraHeaders: { 'X-DSH-Task-End': '1' },
         log,
       })
-      log(`已发出任务结束邮件：${title}（第 ${report.turn ?? '?'} 轮，${report.attachments.length} 个附件文件名）`)
+      log(`已发出任务结束邮件：${title}（第 ${report.turn ?? '?'} 轮，${report.attachments.length} 个附件文件名`
+        + `${embedded.length > 0 ? `，已附上 ${embedded.length} 个交付文件：${embedded.join('、')}` : ''}）`)
       if (auditFile) void appendAudit(auditFile, {
         kind: 'task-end',
         messageId,
@@ -362,6 +505,7 @@ export function createTaskEndNotifier({ settings, deps, resolveTitle = fallbackT
         end: report.reason?.kind ?? null,
         title,
         attachments: report.attachments.map((item) => item.name),
+        embedded: embedded,
       }, log)
       // 邮件真的出去了才开待命窗口：没发出去就没有可回的信。
       if (typeof onDelivered === 'function') {

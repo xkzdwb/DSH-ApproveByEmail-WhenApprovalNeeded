@@ -1,35 +1,12 @@
 {
-  "name": "dsh-approve-by-email",
-  "version": "1.3.0",
+  "name": "dsh-approval-email",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
-  "description": "DSH 邮件通道：审批/提问先在桌面等 30 秒，没人动才发邮件；每个任务结束发完成邮件，之后留 30 分钟窗口，回信即继续执行。零依赖",
-  "license": "MIT",
-  "engines": {
-    "node": ">=20"
-  },
-  "keywords": [
-    "dsh",
-    "deepseek",
-    "cordis",
-    "plugin",
-    "approval",
-    "permission",
-    "email",
-    "smtp",
-    "imap"
-  ],
+  "description": "DSH 邮件通道：审批/提问先在桌面等 30 秒，没人动才发邮件；每个任务结束发完成邮件，之后留 30 分钟窗口，回信即继续执行。",
   "main": "src/plugin.js",
-  "files": [
-    "src/",
-    "examples/",
-    "README.md",
-    "LICENSE",
-    "secrets.example.json"
-  ],
   "scripts": {
     "test": "node test/run-tests.mjs",
-    "test:buttons": "node test/run-button-tests.mjs",
     "probe": "node tools/probe-mail.mjs"
   }
 }

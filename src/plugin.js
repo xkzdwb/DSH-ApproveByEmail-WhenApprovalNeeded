@@ -19,7 +19,7 @@ import { readSettings } from './config.mjs'
 import { createAnswerer } from './answerer.mjs'
 import { sendMail } from './mail-smtp.mjs'
 import { MailboxWatcher } from './mail-imap.mjs'
-import { createTaskEndNotifier, fallbackTitle } from './task-end.mjs'
+import { createTaskEndNotifier, fallbackTitle, startedAtOf } from './task-end.mjs'
 import { createMailCommander, createPromptDeliverer } from './followup.mjs'
 import { createButtonHub } from './button.mjs'
 
@@ -51,11 +51,35 @@ function apply(ctx, rawConfig) {
   // 服务起不来（端口被占、权限不够）也不影响主链路：邮件退化成只有正文手打写法。
   const buttons = settings.mailButtonMode === 'copy' ? createButtonHub({ settings, log }) : null
 
+  // 会话名：优先 DSH 的标题服务（它可能比本插件晚注册，所以发信时再取，不能挂载时取一次），
+  // 标题还没生成时退回首条用户消息。审批/提问邮件和完成邮件共用这一份。
+  const titleOf = (session) => {
+    try {
+      const titleService = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined
+      const title = titleService?.get?.(session)?.title
+      if (typeof title === 'string' && title.trim() !== '') return title.trim()
+    } catch {
+      // 标题服务不可用时退回首条用户消息，不影响邮件本身。
+    }
+    return fallbackTitle(session)
+  }
+
+  /** 审批/提问邮件里要带的「会话名 + 整个对话最初开始的时间」；取不到就返回 null。 */
+  const describeSession = (session) => {
+    if (session === undefined || session === null) return null
+    try {
+      return { title: titleOf(session), startedAt: startedAtOf(session) }
+    } catch {
+      return null
+    }
+  }
+
   const deps = {
     sendMail,
     createWatcher: (options) => new MailboxWatcher(options),
     log,
     buttons,
+    describeSession,
     auditFile: settings.auditFile === '' ? join(here, '..', 'audit', 'audit.jsonl') : settings.auditFile,
   }
 
@@ -83,17 +107,7 @@ function apply(ctx, rawConfig) {
       // 完成邮件发出后开（或顺延）该会话的待命窗口。
       onDelivered: (session, info) => commander.open(session, info),
     },
-    resolveTitle: (session) => {
-      try {
-        // 发信时再取标题服务：它可能比本插件晚注册，挂载时取一次会永远是 undefined。
-        const titleService = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined
-        const title = titleService?.get?.(session)?.title
-        if (typeof title === 'string' && title.trim() !== '') return title.trim()
-      } catch {
-        // 标题服务不可用时退回首条用户消息，不影响通知本身。
-      }
-      return fallbackTitle(session)
-    },
+    resolveTitle: titleOf,
   })
   if (settings.notifyOnTurnEnd) {
     ctx.on('session/event', (session, event) => taskEnds.handle(session, event))
@@ -119,7 +133,7 @@ function apply(ctx, rawConfig) {
     + `轮询 ${settings.pollIntervalMs}ms，${settings.waitMs === 0 ? '永不超时' : `${settings.waitMs}ms 超时`}`
     + `${settings.notifyOnly ? '，仅通知模式' : ''}`
     + `，桌面优先 ${settings.desktopFirstMs === 0 ? '关（邮件即刻发）' : `${Math.round(settings.desktopFirstMs / 1000)} 秒`}`
-    + `，任务结束邮件${settings.notifyOnTurnEnd ? '开' : '关'}`
+    + `，任务结束邮件${settings.notifyOnTurnEnd ? `开${settings.taskEndAttachDeliverables ? '（交付文件 1–2 个时随信附上）' : ''}` : '关'}`
     + `，邮件待命${settings.idleAfterMailMs === 0 ? '关' : `${Math.round(settings.idleAfterMailMs / 60000)} 分钟`}`
     + `，审批界面卡${settings.showApprovalCard ? '开' : '关'}，提问界面卡${settings.showQuestionCard ? '开' : '关'}`
     + `，邮件按钮${settings.mailButtonMode === 'off' ? '关' : settings.mailButtonMode === 'copy' ? '复制形态（点开网页，需同网）' : '回信形态（点开即一封填好的回信）'}）`)

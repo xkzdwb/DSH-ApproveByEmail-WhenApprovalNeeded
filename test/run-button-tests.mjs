@@ -134,6 +134,27 @@ check('令牌行也放大（要复制的其实有两处）', () => {
   const { html } = buildNotification({ settings: settings(), token: 'a1b2c3d4', req: REQ })
   assert.match(html, /font-size:18px[^>]*>令牌/, '令牌那行应比正文大')
 })
+
+console.log('\n邮件正文 · 会话名与会话最初开始时间')
+check('审批邮件带上「会话名称（最初开始时间）」', () => {
+  const { text, html } = buildNotification({
+    settings: settings(),
+    token: 'a1b2c3d4',
+    req: REQ,
+    session: { title: '写周报', startedAt: new Date('2026-12-01T15:39:39Z') },
+  })
+  assert.ok(text.includes('会话名称：写周报（最初开始时间：2026/12/01 23:39:39）'), `纯文本里要有会话名称：\n${text}`)
+  assert.ok(html.includes('写周报（最初开始时间：2026/12/01 23:39:39）'), 'HTML 表格里也要有')
+  // 会话名称（标题 + 最初开始时间）必须排在会话编码前面 —— 与完成邮件同一顺序。
+  assert.ok(text.indexOf('会话名称：') < text.indexOf('会话：'), '纯文本里会话名称要在会话编码前')
+  assert.ok(html.indexOf('>会话名称<') < html.indexOf('>会话<'), 'HTML 里会话名称要在会话编码前')
+})
+check('会话信息取不到时只少一行，不影响其它字段', () => {
+  const { text } = buildNotification({ settings: settings(), token: 'a1b2c3d4', req: REQ })
+  assert.ok(!text.includes('会话名称：'), '取不到就不写这一行')
+  assert.ok(text.includes('会话：'), '会话 id 那行照旧')
+})
+
 check('默认形态不提示任何「按钮」', () => {
   const { text, html } = buildNotification({ settings: settings(), token: 'a1b2c3d4', req: REQ })
   assert.ok(!text.includes('按钮'), '纯文本里不该提按钮')
